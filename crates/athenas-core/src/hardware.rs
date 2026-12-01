@@ -31,6 +31,42 @@ pub struct GpuInfo {
     /// while the actual available memory is the system RAM.
     #[serde(default)]
     pub is_apu: bool,
+    /// Shared GTT / unified system memory mapped to the GPU (MB), when exposed
+    /// by the driver (e.g. Linux `amdgpu` `mem_info_gtt_total`).
+    #[serde(default)]
+    pub gtt_total_mb: u64,
+    /// Currently used GTT / unified GPU memory (MB).
+    #[serde(default)]
+    pub gtt_used_mb: u64,
+}
+
+impl GpuInfo {
+    /// Total and used GPU-accessible memory (MB) for telemetry display.
+    ///
+    /// On APUs with unified GTT memory (e.g. AMD Ryzen `amdgpu`), returns the
+    /// combined VRAM carveout + GTT pool (matching what Vulkan/llama.cpp sees).
+    /// On discrete GPUs, returns dedicated VRAM.
+    pub fn effective_gpu_memory_mb(&self) -> (u64, u64) {
+        if self.is_apu && self.gtt_total_mb > 0 {
+            (
+                self.vram_total_mb.saturating_add(self.gtt_total_mb),
+                self.vram_used_mb.saturating_add(self.gtt_used_mb),
+            )
+        } else {
+            (self.vram_total_mb, self.vram_used_mb)
+        }
+    }
+}
+
+/// Live memory usage snapshot for a single GPU, returned by
+/// `HardwareInfo::detect_memory_snapshot` for periodic UI telemetry refreshes.
+#[derive(Debug, Clone)]
+pub struct GpuMemorySample {
+    pub index: u32,
+    pub vram_total_mb: u64,
+    pub vram_used_mb: u64,
+    pub gtt_total_mb: u64,
+    pub gtt_used_mb: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,26 +93,68 @@ impl std::fmt::Display for GpuVendor {
 
 impl std::fmt::Display for GpuInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "[{}] {} ({} VRAM: {}MB/{}MB)",
-            self.index, self.name, self.vendor, self.vram_used_mb, self.vram_total_mb
-        )
+        if self.is_apu && self.gtt_total_mb > 0 {
+            let (total, used) = self.effective_gpu_memory_mb();
+            write!(
+                f,
+                "[{}] {} ({} GPU: {}MB/{}MB unified — VRAM {}MB/{}MB + GTT {}MB/{}MB)",
+                self.index,
+                self.name,
+                self.vendor,
+                used,
+                total,
+                self.vram_used_mb,
+                self.vram_total_mb,
+                self.gtt_used_mb,
+                self.gtt_total_mb
+            )
+        } else {
+            write!(
+                f,
+                "[{}] {} ({} VRAM: {}MB/{}MB)",
+                self.index, self.name, self.vendor, self.vram_used_mb, self.vram_total_mb
+            )
+        }
     }
 }
 
 impl HardwareInfo {
-    /// Re-read system memory (total / available) from the OS, in place.
-    /// Values are only overwritten when the OS reports non-zero values,
+    /// Re-read system RAM and live GPU memory usage from the OS, in place.
+    /// Values are only overwritten when the OS reports valid readings,
     /// so a failed read never wipes out a previous detection.
     pub fn refresh_memory(&mut self) {
-        let (total, available) = detect_memory();
+        let (total, available, gpu_samples) = Self::detect_memory_snapshot(&self.gpus);
         if total > 0 {
             self.memory_total_mb = total;
         }
         if available > 0 {
             self.memory_available_mb = available;
         }
+        self.apply_gpu_memory_samples(&gpu_samples);
+    }
+
+    /// Apply a batch of live GPU memory samples in place.
+    pub fn apply_gpu_memory_samples(&mut self, samples: &[GpuMemorySample]) {
+        for sample in samples {
+            if let Some(gpu) = self.gpus.iter_mut().find(|g| g.index == sample.index) {
+                if sample.vram_total_mb > 0 {
+                    gpu.vram_total_mb = sample.vram_total_mb;
+                }
+                gpu.vram_used_mb = sample.vram_used_mb;
+                if sample.gtt_total_mb > 0 {
+                    gpu.gtt_total_mb = sample.gtt_total_mb;
+                }
+                gpu.gtt_used_mb = sample.gtt_used_mb;
+            }
+        }
+    }
+
+    /// Read `(ram_total_mb, ram_available_mb, gpu_samples)` from the OS.
+    /// Performs blocking file/process I/O — call from `spawn_blocking`.
+    pub fn detect_memory_snapshot(gpus: &[GpuInfo]) -> (u64, u64, Vec<GpuMemorySample>) {
+        let (total, available) = detect_memory();
+        let samples = detect_gpu_memory_samples(gpus);
+        (total, available, samples)
     }
 }
 
@@ -456,6 +534,8 @@ fn detect_nvidia_gpus() -> std::result::Result<Vec<GpuInfo>, ()> {
                 driver_version: parts[4].to_string(),
                 compute_capability: Some(parts[5].to_string()),
                 is_apu: is_apu_name(parts[1]),
+                gtt_total_mb: 0,
+                gtt_used_mb: 0,
             });
         }
     }
@@ -530,6 +610,8 @@ fn detect_amd_gpus_linux() -> std::result::Result<Vec<GpuInfo>, ()> {
                     driver_version: "ROCm".to_string(),
                     compute_capability: None,
                     is_apu: is_apu_name(&name) || vram_total_mb < 1024,
+                    gtt_total_mb: 0,
+                    gtt_used_mb: 0,
                 });
             }
         }
@@ -602,6 +684,8 @@ fn detect_amd_gpus_windows() -> std::result::Result<Vec<GpuInfo>, ()> {
                 driver_version,
                 compute_capability: None,
                 is_apu: is_apu_name(&name) || vram_total_mb < 1024,
+                gtt_total_mb: 0,
+                gtt_used_mb: 0,
             });
             index += 1;
         }
@@ -774,6 +858,8 @@ where
 
         let vram_total_mb = read_mb("mem_info_vram_total");
         let vram_used_mb = read_mb("mem_info_vram_used");
+        let gtt_total_mb = read_mb("mem_info_gtt_total");
+        let gtt_used_mb = read_mb("mem_info_gtt_used");
 
         let is_apu = is_apu_name(&name)
             || match vendor {
@@ -795,11 +881,67 @@ where
             },
             compute_capability: None,
             is_apu,
+            gtt_total_mb,
+            gtt_used_mb,
         });
         next_index += 1;
     }
 
     gpus
+}
+
+/// Re-read live VRAM / GTT usage for already-detected GPUs.
+fn detect_gpu_memory_samples(gpus: &[GpuInfo]) -> Vec<GpuMemorySample> {
+    if gpus.is_empty() {
+        return Vec::new();
+    }
+
+    let mut samples = Vec::new();
+
+    if gpus.iter().any(|g| g.vendor == GpuVendor::Nvidia) {
+        if let Ok(nvidia) = detect_nvidia_gpus() {
+            for ng in nvidia {
+                samples.push(GpuMemorySample {
+                    index: ng.index,
+                    vram_total_mb: ng.vram_total_mb,
+                    vram_used_mb: ng.vram_used_mb,
+                    gtt_total_mb: 0,
+                    gtt_used_mb: 0,
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // Fast sysfs reads for AMD/Intel GPUs (no subprocesses needed).
+        let already_sampled: std::collections::HashSet<u32> =
+            samples.iter().map(|s| s.index).collect();
+        let non_nvidia_existing: Vec<GpuInfo> = gpus
+            .iter()
+            .filter(|g| g.vendor == GpuVendor::Nvidia)
+            .cloned()
+            .collect();
+        let drm_fresh = detect_drm_gpus_from_dir(
+            std::path::Path::new("/sys/class/drm"),
+            &non_nvidia_existing,
+            |_| None,
+        );
+        for (fresh, target) in drm_fresh
+            .into_iter()
+            .zip(gpus.iter().filter(|g| !already_sampled.contains(&g.index)))
+        {
+            samples.push(GpuMemorySample {
+                index: target.index,
+                vram_total_mb: fresh.vram_total_mb,
+                vram_used_mb: fresh.vram_used_mb,
+                gtt_total_mb: fresh.gtt_total_mb,
+                gtt_used_mb: fresh.gtt_used_mb,
+            });
+        }
+    }
+
+    samples
 }
 
 fn detect_vulkan() -> bool {
@@ -899,6 +1041,8 @@ mod tests {
             driver_version: "test".to_string(),
             compute_capability: None,
             is_apu,
+            gtt_total_mb: 0,
+            gtt_used_mb: 0,
         }
     }
 
@@ -1071,6 +1215,8 @@ mod tests {
             driver_version: "ROCm".to_string(),
             compute_capability: None,
             is_apu: false,
+            gtt_total_mb: 0,
+            gtt_used_mb: 0,
         }];
         let deduped = detect_drm_gpus_from_dir(&dir, &existing_amd, |_| None);
         assert_eq!(deduped.len(), 1);
@@ -1078,5 +1224,34 @@ mod tests {
         assert_eq!(deduped[0].index, 1);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn effective_gpu_memory_combines_vram_and_gtt_for_apu_and_updates_via_samples() {
+        let mut h = hw(
+            28 * 1024,
+            vec![GpuInfo {
+                index: 0,
+                name: "AMD Barcelo".to_string(),
+                vendor: GpuVendor::Amd,
+                vram_total_mb: 3072,
+                vram_used_mb: 700,
+                driver_version: "amdgpu".to_string(),
+                compute_capability: None,
+                is_apu: true,
+                gtt_total_mb: 20758,
+                gtt_used_mb: 100,
+            }],
+        );
+        assert_eq!(h.gpus[0].effective_gpu_memory_mb(), (23830, 800));
+
+        h.apply_gpu_memory_samples(&[GpuMemorySample {
+            index: 0,
+            vram_total_mb: 3072,
+            vram_used_mb: 2980,
+            gtt_total_mb: 20758,
+            gtt_used_mb: 6200,
+        }]);
+        assert_eq!(h.gpus[0].effective_gpu_memory_mb(), (23830, 9180));
     }
 }

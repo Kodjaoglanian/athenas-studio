@@ -2343,6 +2343,19 @@ async fn load_model_endpoint(
             }
         };
 
+    let draft_model_path = match inference.draft_model.clone() {
+        Some(raw) => tokio::task::spawn_blocking(move || {
+            let models_dir = athenas_core::AppConfig::load()
+                .map(|c| c.paths.models_dir)
+                .unwrap_or_default();
+            athenas_core::resolve_draft_model_path(&raw, &models_dir)
+        })
+        .await
+        .ok()
+        .flatten(),
+        None => None,
+    };
+
     let load_config = ModelLoadConfig {
         model_path: req.model_path.clone(),
         gpu_layers: req.gpu_layers.unwrap_or(inference.default_gpu_layers),
@@ -2357,11 +2370,15 @@ async fn load_model_endpoint(
         reasoning_enabled: req.reasoning_enabled.unwrap_or(inference.reasoning_enabled),
         reasoning_budget: req.reasoning_budget.unwrap_or(inference.reasoning_budget),
         mmproj_path: req.mmproj_path,
-        lora_paths: req.lora_paths.clone(),
+        lora_paths: if req.lora_paths.is_empty() {
+            inference.lora_paths.clone()
+        } else {
+            req.lora_paths.clone()
+        },
         parallel_slots: req.parallel_slots.unwrap_or(inference.parallel_slots),
-        draft_model_path: None,
-        draft_max_tokens: 16,
-        draft_min_ctx: 512,
+        draft_model_path,
+        draft_max_tokens: inference.draft_max_tokens,
+        draft_min_ctx: inference.draft_min_ctx,
         auto_install_deps: state.auto_install_deps,
     };
 

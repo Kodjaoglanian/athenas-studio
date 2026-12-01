@@ -769,6 +769,7 @@ impl Backend for VllmBackend {
                 context_size: self.context_size,
                 gpu_layers: -1,
                 backend_name: "vllm".to_string(),
+                draft_model: None,
             })
         } else {
             None

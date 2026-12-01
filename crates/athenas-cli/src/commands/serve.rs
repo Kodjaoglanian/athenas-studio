@@ -64,20 +64,12 @@ pub async fn run(
         context_size
     };
 
-    // Resolve draft model path (relative to models_dir or absolute)
-    let draft_model_path = config.inference.draft_model.as_ref().map(|p| {
-        let path = std::path::Path::new(p);
-        if path.is_absolute() {
-            p.clone()
-        } else {
-            config
-                .paths
-                .models_dir
-                .join(p)
-                .to_string_lossy()
-                .to_string()
-        }
-    });
+    // Resolve draft model path (sanitizing stray newlines; relative to models_dir or absolute)
+    let draft_model_path = config
+        .inference
+        .draft_model
+        .as_deref()
+        .and_then(|p| athenas_core::resolve_draft_model_path(p, &config.paths.models_dir));
 
     if config.inference.auto_resource_limits {
         // Cap threads: leave cpu_reserve_cores free for the OS

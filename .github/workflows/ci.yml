@@ -119,4 +119,6 @@ jobs:
       - name: Install cross
         if: steps.cross-cache.outputs.cache-hit != 'true'
         run: cargo install cross --git https://github.com/cross-rs/cross
+      - name: Clear stale ort-sys build cache
+        run: rm -rf "target/${{ matrix.target }}/debug/build/ort-sys"
       - run: cross check --target ${{ matrix.target }} --all

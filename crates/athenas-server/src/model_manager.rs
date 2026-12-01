@@ -56,6 +56,7 @@ impl ModelManager {
             context_size: 0,
             gpu_layers: 0,
             backend_name: backend.name().to_string(),
+            draft_model: None,
         });
         let id = info.name.clone();
         self.backends.insert(id.clone(), Arc::from(backend));
@@ -165,6 +166,7 @@ impl ModelManager {
                     context_size: 0,
                     gpu_layers: 0,
                     backend_name: backend.name().to_string(),
+                    draft_model: None,
                 });
                 LoadedModel {
                     id: id.clone(),

@@ -494,6 +494,7 @@ pub struct ServerPanelState {
     // Model selection
     pub models: Vec<RegistryModelInfo>,
     pub model_selected: usize,
+    pub draft_candidates: Vec<RegistryModelInfo>,
 
     // Config values (edited copies)
     pub host: String,
@@ -591,6 +592,7 @@ impl ServerPanelState {
     pub fn new(config: &AppConfig, hardware: HardwareInfo) -> Self {
         let registry = ModelRegistry::new(config.paths.models_dir.clone());
         let models = registry.list_local_models().unwrap_or_default();
+        let draft_candidates = registry.list_draft_models().unwrap_or_default();
 
         Self {
             fields: ConfigField::all(),
@@ -600,6 +602,7 @@ impl ServerPanelState {
             edit_buffer: String::new(),
             models,
             model_selected: 0,
+            draft_candidates,
             host: config.server.default_host.clone(),
             port: config.server.default_port,
             max_concurrent: config.server.max_concurrent_requests,
@@ -628,7 +631,12 @@ impl ServerPanelState {
             auto_resource_limits: config.inference.auto_resource_limits,
             parallel_slots: config.inference.parallel_slots,
             lora_paths: config.inference.lora_paths.join(", "),
-            draft_model: config.inference.draft_model.clone().unwrap_or_default(),
+            draft_model: config
+                .inference
+                .draft_model
+                .as_deref()
+                .map(|s| s.replace(['\r', '\n'], "").trim().to_string())
+                .unwrap_or_default(),
             draft_max_tokens: config.inference.draft_max_tokens,
             draft_min_ctx: config.inference.draft_min_ctx,
             auto_install_deps: config.inference.auto_install_deps,
@@ -669,6 +677,7 @@ impl ServerPanelState {
     pub fn refresh_models(&mut self, config: &AppConfig) {
         let registry = ModelRegistry::new(config.paths.models_dir.clone());
         self.models = registry.list_local_models().unwrap_or_default();
+        self.draft_candidates = registry.list_draft_models().unwrap_or_default();
         // Keep the selection in bounds — models may have been deleted
         // or added since the last scan.
         if self.models.is_empty() {
@@ -736,7 +745,12 @@ impl ServerPanelState {
         self.auto_install_deps = config.inference.auto_install_deps;
         self.parallel_slots = config.inference.parallel_slots;
         self.lora_paths = config.inference.lora_paths.join(", ");
-        self.draft_model = config.inference.draft_model.clone().unwrap_or_default();
+        self.draft_model = config
+            .inference
+            .draft_model
+            .as_deref()
+            .map(|s| s.replace(['\r', '\n'], "").trim().to_string())
+            .unwrap_or_default();
         self.draft_max_tokens = config.inference.draft_max_tokens;
         self.draft_min_ctx = config.inference.draft_min_ctx;
         self.vs_enabled = config.server.vector_store.enabled;
@@ -912,10 +926,19 @@ impl ServerPanelState {
                 }
             }
             ConfigField::DraftModel => {
-                if self.draft_model.is_empty() {
-                    "(none)".to_string()
+                let display = if self.draft_model.is_empty() {
+                    "(auto / none)".to_string()
                 } else {
-                    self.draft_model.clone()
+                    std::path::Path::new(&self.draft_model)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&self.draft_model)
+                        .to_string()
+                };
+                if self.draft_candidates.is_empty() {
+                    display
+                } else {
+                    format!("◀ {} ▶", display)
                 }
             }
             ConfigField::DraftMaxTokens => self.draft_max_tokens.to_string(),
@@ -1044,7 +1067,7 @@ impl ServerPanelState {
             ConfigField::ParallelSlots => "Parallel decoding slots (1=safe, 4=fast but more RAM)",
             ConfigField::LoraPaths => "Comma-separated paths to .gguf LoRA adapter files",
             ConfigField::DraftModel => {
-                "Draft model for speculative decoding (path relative to models dir)"
+                "Left/Right to select draft model (Enter to edit path); auto-detects sibling dspark/dflash when empty"
             }
             ConfigField::DraftMaxTokens => "Max tokens draft model proposes per step (8-64)",
             ConfigField::DraftMinCtx => "Minimum context size for draft model",
@@ -1110,7 +1133,12 @@ impl ServerPanelState {
 
     pub fn save_edit(&mut self) -> Result<(), String> {
         let field = self.current_field().clone();
-        let value = self.edit_buffer.trim().to_string();
+        // Strip CR/LF so wrapped terminal pastes never corrupt single-line values/paths.
+        let value = self
+            .edit_buffer
+            .replace(['\r', '\n'], "")
+            .trim()
+            .to_string();
 
         match field {
             ConfigField::Host => {
@@ -1378,6 +1406,51 @@ impl ServerPanelState {
         };
         self.gpu_runtime = next;
         next
+    }
+
+    /// Cycle `draft_model` through `(auto / none)` and all local `.gguf` draft
+    /// candidates (dedicated `dspark`/`dflash` files first). Returns a concise
+    /// display name for the status bar.
+    pub fn cycle_draft_model(&mut self, forward: bool) -> String {
+        if self.draft_candidates.is_empty() {
+            return if self.draft_model.is_empty() {
+                "(auto / none)".to_string()
+            } else {
+                self.draft_model.clone()
+            };
+        }
+
+        // Index 0 = "" (auto / none), indices 1..=len = draft_candidates[idx - 1].
+        let total = self.draft_candidates.len() + 1;
+        let current_idx = if self.draft_model.is_empty() {
+            0
+        } else {
+            self.draft_candidates
+                .iter()
+                .position(|m| {
+                    let p = m.file_path.to_string_lossy();
+                    p == self.draft_model || m.name == self.draft_model || m.id == self.draft_model
+                })
+                .map(|i| i + 1)
+                .unwrap_or(0)
+        };
+
+        let next_idx = if forward {
+            (current_idx + 1) % total
+        } else if current_idx == 0 {
+            total - 1
+        } else {
+            current_idx - 1
+        };
+
+        if next_idx == 0 {
+            self.draft_model.clear();
+            "(auto / none)".to_string()
+        } else {
+            let chosen = &self.draft_candidates[next_idx - 1];
+            self.draft_model = chosen.file_path.to_string_lossy().to_string();
+            chosen.name.clone()
+        }
     }
 
     pub fn select_model_next(&mut self) {
@@ -1847,6 +1920,8 @@ mod tests {
             driver_version: "test".to_string(),
             compute_capability: None,
             is_apu: false,
+            gtt_total_mb: 0,
+            gtt_used_mb: 0,
         });
         state.models = vec![test_model(4096)];
         state.model_selected = 0;
@@ -1880,5 +1955,36 @@ mod tests {
         assert_eq!(state.cycle_gpu_runtime(false), GpuRuntime::Cuda);
         assert_eq!(state.cycle_gpu_runtime(false), GpuRuntime::Auto);
         assert_eq!(state.cycle_gpu_runtime(false), GpuRuntime::Cpu);
+    }
+
+    #[test]
+    fn cycle_draft_model_and_strip_pasted_newlines() {
+        let mut state = test_state();
+        let mut draft = test_model(385);
+        draft.name = "dspark-Inkling-2-Mini-Q8_0.gguf".to_string();
+        draft.file_path = std::path::PathBuf::from("/models/dspark-Inkling-2-Mini-Q8_0.gguf");
+        state.draft_candidates = vec![draft];
+
+        assert_eq!(
+            state.cycle_draft_model(true),
+            "dspark-Inkling-2-Mini-Q8_0.gguf"
+        );
+        assert_eq!(state.draft_model, "/models/dspark-Inkling-2-Mini-Q8_0.gguf");
+        assert_eq!(state.cycle_draft_model(true), "(auto / none)");
+        assert!(state.draft_model.is_empty());
+        assert_eq!(
+            state.cycle_draft_model(false),
+            "dspark-Inkling-2-Mini-Q8_0.gguf"
+        );
+
+        // Pasted wrapped paths with embedded newlines must be sanitized on save.
+        state.selected = state
+            .fields
+            .iter()
+            .position(|f| *f == ConfigField::DraftModel)
+            .unwrap();
+        state.edit_buffer = "/models/dspark-Inkling-2-Mini-Q8_\n0.gguf\r\n".to_string();
+        assert!(state.save_edit().is_ok());
+        assert_eq!(state.draft_model, "/models/dspark-Inkling-2-Mini-Q8_0.gguf");
     }
 }

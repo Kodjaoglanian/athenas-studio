@@ -72,6 +72,8 @@ pub struct ModelInfo {
     pub context_size: u32,
     pub gpu_layers: i32,
     pub backend_name: String,
+    /// Active speculative-decoding draft model filename, if any.
+    pub draft_model: Option<String>,
 }
 
 pub struct BackendFactory;

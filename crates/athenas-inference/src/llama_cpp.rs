@@ -141,6 +141,8 @@ pub struct LlamaCppBackend {
     tried_install_vulkan: bool,
     /// Whether reasoning/thinking mode is enabled (from config)
     reasoning_enabled: bool,
+    /// Active speculative-decoding draft model filename, if loaded
+    active_draft_model: Option<String>,
     /// True on the primary instance that owns the watchdog; false on boxed_clone()
     owns_watchdog: bool,
     /// Watchdog task that periodically checks if llama-server is alive
@@ -180,6 +182,7 @@ impl LlamaCppBackend {
             tried_install_libgomp: false,
             tried_install_vulkan: false,
             reasoning_enabled: true,
+            active_draft_model: None,
             owns_watchdog: true,
             watchdog_handle: None,
             watchdog_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -507,14 +510,30 @@ impl LlamaCppBackend {
             }
         }
 
-        // Speculative decoding with a draft model
-        if let Some(ref draft_path) = config.draft_model_path {
-            if !draft_path.is_empty() && std::path::Path::new(draft_path).exists() {
+        // Speculative decoding with a draft model: use configured draft model
+        // (sanitizing any stray CR/LF from wrapped terminal pastes) or auto-detect
+        // a sibling dedicated draft GGUF (dspark / dflash / eagle3) in the same
+        // directory, mirroring auto_detect_mmproj().
+        self.active_draft_model = None;
+        let resolved_draft = config
+            .draft_model_path
+            .as_deref()
+            .map(|p| p.replace(['\r', '\n'], "").trim().to_string())
+            .filter(|p| !p.is_empty())
+            .or_else(|| {
+                if self.embedding_mode || self.decision_mode {
+                    None
+                } else {
+                    auto_detect_draft_model(&config.model_path)
+                }
+            });
+        if let Some(draft_path) = resolved_draft {
+            if std::path::Path::new(&draft_path).exists() {
                 info!(
                     "Speculative decoding enabled: draft model={}, max_tokens={}, min_ctx={}",
                     draft_path, config.draft_max_tokens, config.draft_min_ctx
                 );
-                cmd.arg("--model-draft").arg(draft_path);
+                cmd.arg("--model-draft").arg(&draft_path);
                 if supports_spec_draft {
                     // Newer llama.cpp: --draft-* was removed in favor of
                     // --spec-draft-* (and draft ctx is managed internally).
@@ -530,7 +549,12 @@ impl LlamaCppBackend {
                             .arg(config.draft_min_ctx.to_string());
                     }
                 }
-            } else if !draft_path.is_empty() {
+                self.active_draft_model = std::path::Path::new(&draft_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(String::from)
+                    .or(Some(draft_path));
+            } else {
                 warn!(
                     "Draft model path '{}' not found — speculative decoding disabled",
                     draft_path
@@ -1113,6 +1137,17 @@ impl Backend for LlamaCppBackend {
             })
             .await
             {
+                if let Some(ref arch) = metadata.architecture {
+                    if athenas_core::is_draft_only_architecture(arch) {
+                        return Err(AthenasError::Backend(format!(
+                            "This file uses the '{}' speculative-decoding draft architecture and \
+                             cannot be loaded standalone. Load the main target model instead \
+                             (sibling dspark/dflash drafts are auto-detected, or set Draft Model \
+                             in Server → Advanced).",
+                            arch
+                        )));
+                    }
+                }
                 self.embedding_mode = configure_embedding_model(&metadata, &mut config);
                 self.decision_mode = is_decision_model(
                     &config.model_path,
@@ -1151,6 +1186,7 @@ impl Backend for LlamaCppBackend {
         self.loaded = false;
         self.model_path.clear();
         self.model_name.clear();
+        self.active_draft_model = None;
         Ok(())
     }
 
@@ -2008,6 +2044,7 @@ impl Backend for LlamaCppBackend {
                 context_size: self.context_size,
                 gpu_layers: self.gpu_layers,
                 backend_name: "llama.cpp".to_string(),
+                draft_model: self.active_draft_model.clone(),
             })
         } else {
             None
@@ -2055,6 +2092,7 @@ impl Backend for LlamaCppBackend {
             tried_install_libgomp: self.tried_install_libgomp,
             tried_install_vulkan: self.tried_install_vulkan,
             reasoning_enabled: self.reasoning_enabled,
+            active_draft_model: self.active_draft_model.clone(),
             owns_watchdog: false,
             watchdog_handle: None, // Watchdog is not cloned
             watchdog_stop: self.watchdog_stop.clone(),
@@ -2147,6 +2185,65 @@ fn auto_detect_mmproj(model_path: &str) -> Option<String> {
     let result = candidates.first().map(|(p, _, _)| p.clone());
     if let Some(ref p) = result {
         info!("Auto-detected mmproj: {}", p);
+    }
+    result
+}
+
+/// Auto-detect a dedicated speculative-decoding draft GGUF (DSpark / DFlash /
+/// EAGLE-3) sitting in the same directory as the target model.
+fn auto_detect_draft_model(model_path: &str) -> Option<String> {
+    let path = std::path::Path::new(model_path);
+    let dir = path.parent()?;
+    let entries = std::fs::read_dir(dir).ok()?;
+
+    let model_file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let model_canonical = std::fs::canonicalize(path).ok();
+
+    let mut candidates: Vec<(String, usize, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        if !entry_path.is_file() {
+            continue;
+        }
+        let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        if !lower.ends_with(".gguf") || lower == model_file_name || lower.contains("mmproj") {
+            continue;
+        }
+        if let Some(ref model_canon) = model_canonical {
+            if std::fs::canonicalize(&entry_path).ok().as_ref() == Some(model_canon) {
+                continue;
+            }
+        }
+        if !athenas_core::is_draft_only_filename(&lower) {
+            continue;
+        }
+        let priority = if lower.contains("dspark") {
+            0
+        } else if lower.contains("dflash") {
+            1
+        } else {
+            2
+        };
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        candidates.push((entry_path.to_string_lossy().to_string(), priority, size));
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Prefer dspark > dflash > eagle3, then smaller size.
+    candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+    let result = candidates.first().map(|(p, _, _)| p.clone());
+    if let Some(ref p) = result {
+        info!("Auto-detected speculative draft model: {}", p);
     }
     result
 }
@@ -2365,6 +2462,37 @@ mod tests {
         assert_eq!(
             auto_detect_mmproj(vision_model.to_str().unwrap()),
             Some(mmproj.to_string_lossy().to_string())
+        );
+    }
+
+    #[test]
+    fn auto_detect_draft_model_finds_sibling_dspark_and_skips_self() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_model = dir.path().join("Inkling-2-Mini-Ora-2.4bpw.gguf");
+        std::fs::write(&main_model, b"main").unwrap();
+        let mmproj = dir.path().join("mmproj-Inkling-2-Mini-BF16.gguf");
+        std::fs::write(&mmproj, b"proj").unwrap();
+
+        assert_eq!(auto_detect_draft_model(main_model.to_str().unwrap()), None);
+
+        let dflash = dir.path().join("dflash-Inkling-2-Mini-Q8_0.gguf");
+        std::fs::write(&dflash, b"dflash").unwrap();
+        assert_eq!(
+            auto_detect_draft_model(main_model.to_str().unwrap()),
+            Some(dflash.to_string_lossy().to_string())
+        );
+
+        // dspark takes priority over dflash
+        let dspark = dir.path().join("dspark-Inkling-2-Mini-Q8_0.gguf");
+        std::fs::write(&dspark, b"dspark").unwrap();
+        assert_eq!(
+            auto_detect_draft_model(main_model.to_str().unwrap()),
+            Some(dspark.to_string_lossy().to_string())
+        );
+        // Never matches itself
+        assert_ne!(
+            auto_detect_draft_model(dspark.to_str().unwrap()),
+            Some(dspark.to_string_lossy().to_string())
         );
     }
 

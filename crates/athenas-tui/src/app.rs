@@ -175,8 +175,9 @@ pub struct TuiApp {
     update_checking: bool,
     update_status_msg: Option<String>,
     update_pill_cols: Option<(u16, u16)>,
-    // Periodic system memory refresh
-    mem_refresh_task: Option<tokio::task::JoinHandle<(u64, u64)>>,
+    // Periodic system RAM + GPU VRAM/GTT refresh
+    mem_refresh_task:
+        Option<tokio::task::JoinHandle<(u64, u64, Vec<athenas_core::GpuMemorySample>)>>,
     last_mem_refresh: std::time::Instant,
 }
 
@@ -2405,6 +2406,10 @@ impl TuiApp {
 
         let backend_type = self.config.inference.default_backend;
         let hardware = self.hardware.clone();
+        let draft_model_path =
+            self.config.inference.draft_model.as_deref().and_then(|p| {
+                athenas_core::resolve_draft_model_path(p, &self.config.paths.models_dir)
+            });
         let load_config = ModelLoadConfig {
             model_path: path.to_string(),
             gpu_layers: self.config.inference.default_gpu_layers,
@@ -2419,11 +2424,11 @@ impl TuiApp {
             reasoning_enabled: self.config.inference.reasoning_enabled,
             reasoning_budget: self.config.inference.reasoning_budget,
             mmproj_path: None,
-            lora_paths: Vec::new(),
+            lora_paths: self.config.inference.lora_paths.clone(),
             parallel_slots: 1,
-            draft_model_path: None,
-            draft_max_tokens: 16,
-            draft_min_ctx: 512,
+            draft_model_path,
+            draft_max_tokens: self.config.inference.draft_max_tokens,
+            draft_min_ctx: self.config.inference.draft_min_ctx,
             auto_install_deps: self.config.inference.auto_install_deps,
         };
 
@@ -2478,9 +2483,19 @@ impl TuiApp {
                             gpu_name, self.config.inference.gpu_runtime, layers_str
                         )
                     };
+                    let draft_line = info
+                        .as_ref()
+                        .and_then(|i| i.draft_model.as_deref())
+                        .map(|d| {
+                            format!(
+                                "\n  Speculative decoding: {} (max draft tokens: {})",
+                                d, self.config.inference.draft_max_tokens
+                            )
+                        })
+                        .unwrap_or_default();
                     self.chat_state.add_message(
                         "system",
-                        &format!("Model loaded successfully!\n  {}", gpu_msg),
+                        &format!("Model loaded successfully!\n  {}{}", gpu_msg, draft_line),
                     );
                     self.backend = Some(backend);
                     self.is_loading_model = false;
@@ -2625,6 +2640,17 @@ impl TuiApp {
                             } else {
                                 self.server_panel_state
                                     .set_status(format!("GPU runtime: {} — saved", next));
+                            }
+                        }
+                        ConfigField::DraftModel => {
+                            let next = self.server_panel_state.cycle_draft_model(forward);
+                            let config = self.sync_config_from_server_panel();
+                            if let Err(e) = self.save_config_async(config).await {
+                                self.server_panel_state
+                                    .set_error(format!("Failed to save config: {}", e));
+                            } else {
+                                self.server_panel_state
+                                    .set_status(format!("Draft model: {} — saved", next));
                             }
                         }
                         f if f.is_toggle() => {
@@ -3611,14 +3637,14 @@ impl TuiApp {
         }
     }
 
-    /// Keep the server panel's memory numbers fresh: while the server tab
-    /// is open, re-read OS memory every 5s on a blocking thread (file I/O
-    /// must not run on the async runtime — it would freeze the TUI).
+    /// Keep the server panel's RAM and GPU memory numbers fresh: while the
+    /// server tab is open, re-read OS memory + GPU VRAM/GTT every 5s on a
+    /// blocking thread (file I/O must not run on the async runtime).
     async fn poll_mem_refresh(&mut self) {
         // Collect a finished refresh first
         if let Some(task) = self.mem_refresh_task.take() {
             if task.is_finished() {
-                if let Ok((total, avail)) = task.await {
+                if let Ok((total, avail, gpu_samples)) = task.await {
                     if total > 0 {
                         self.hardware.memory_total_mb = total;
                         self.server_panel_state.hardware.memory_total_mb = total;
@@ -3626,6 +3652,12 @@ impl TuiApp {
                     if avail > 0 {
                         self.hardware.memory_available_mb = avail;
                         self.server_panel_state.hardware.memory_available_mb = avail;
+                    }
+                    if !gpu_samples.is_empty() {
+                        self.hardware.apply_gpu_memory_samples(&gpu_samples);
+                        self.server_panel_state
+                            .hardware
+                            .apply_gpu_memory_samples(&gpu_samples);
                     }
                 }
             } else {
@@ -3638,8 +3670,10 @@ impl TuiApp {
             && self.last_mem_refresh.elapsed() >= std::time::Duration::from_secs(5)
         {
             self.last_mem_refresh = std::time::Instant::now();
-            self.mem_refresh_task =
-                Some(tokio::task::spawn_blocking(athenas_core::detect_memory_mb));
+            let gpus_snapshot = self.hardware.gpus.clone();
+            self.mem_refresh_task = Some(tokio::task::spawn_blocking(move || {
+                athenas_core::HardwareInfo::detect_memory_snapshot(&gpus_snapshot)
+            }));
         }
     }
 

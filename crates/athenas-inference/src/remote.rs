@@ -500,6 +500,7 @@ impl Backend for RemoteBackend {
             context_size: 0,
             gpu_layers: -1,
             backend_name: "remote".to_string(),
+            draft_model: None,
         })
     }
 

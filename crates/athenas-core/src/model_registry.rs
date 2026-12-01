@@ -124,6 +124,33 @@ impl ModelRegistry {
         Ok(models)
     }
 
+    /// List local `.gguf` files eligible as speculative-decoding draft models.
+    /// Includes dedicated draft files (`dspark`, `dflash`, `eagle3`) first,
+    /// followed by regular `.gguf` models sorted by size ascending (smaller
+    /// models make better drafts). Excludes `mmproj` projectors.
+    pub fn list_draft_models(&self) -> Result<Vec<ModelInfo>> {
+        let mut models = Vec::new();
+        if !self.models_dir.exists() {
+            return Ok(models);
+        }
+        scan_dir_for_draft_models_inner(&self.models_dir, &mut models, 0)?;
+        models.sort_by(|a, b| {
+            let a_dedicated = is_draft_only_filename(&a.name.to_lowercase())
+                || a.architecture
+                    .as_deref()
+                    .is_some_and(is_draft_only_architecture);
+            let b_dedicated = is_draft_only_filename(&b.name.to_lowercase())
+                || b.architecture
+                    .as_deref()
+                    .is_some_and(is_draft_only_architecture);
+            b_dedicated
+                .cmp(&a_dedicated)
+                .then_with(|| a.file_size_bytes.cmp(&b.file_size_bytes))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(models)
+    }
+
     pub fn find_model(&self, id_or_name: &str) -> Result<ModelInfo> {
         let models = self.list_local_models()?;
         models
@@ -319,9 +346,21 @@ fn scan_dir_for_models_inner(
                     || filename_lower.contains("mmproj-")
                     || filename_lower.contains("-mmproj");
 
-                if ext.eq_ignore_ascii_case("gguf") && !is_mmproj {
+                // Skip speculative-decoding-only draft files (dspark/dflash/eagle3) —
+                // they cannot run standalone and must be loaded via --model-draft.
+                let is_draft_only_name = is_draft_only_filename(&filename_lower);
+
+                if ext.eq_ignore_ascii_case("gguf") && !is_mmproj && !is_draft_only_name {
                     // Read GGUF metadata (architecture, context length, license)
                     let meta = read_gguf_metadata(&path);
+
+                    if meta
+                        .as_ref()
+                        .and_then(|m| m.architecture.as_deref())
+                        .is_some_and(is_draft_only_architecture)
+                    {
+                        continue;
+                    }
 
                     // Categorize model based on architecture
                     let category = meta
@@ -350,6 +389,53 @@ fn scan_dir_for_models_inner(
         }
     }
 
+    Ok(())
+}
+
+fn scan_dir_for_draft_models_inner(
+    dir: &PathBuf,
+    models: &mut Vec<ModelInfo>,
+    depth: usize,
+) -> Result<()> {
+    if depth >= MAX_SCAN_DEPTH {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(dir).map_err(AthenasError::Io)?;
+    for entry in entries {
+        let entry = entry.map_err(AthenasError::Io)?;
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            scan_dir_for_draft_models_inner(&path, models, depth + 1)?;
+        } else if ft.is_file() {
+            if let Some(ext) = path.extension() {
+                if !ext.eq_ignore_ascii_case("gguf") {
+                    continue;
+                }
+                let lower = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if lower.contains("mmproj") {
+                    continue;
+                }
+                let meta = read_gguf_metadata(&path);
+                let mut model = create_model_info_from_file(&path, ModelFormat::Gguf)?;
+                if let Some(meta) = meta {
+                    model.architecture = meta.architecture;
+                    model.context_length = meta.context_length;
+                    model.license = meta.license;
+                }
+                models.push(model);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -472,6 +558,46 @@ fn create_model_info_from_dir(dir: &PathBuf) -> Result<ModelInfo> {
         last_used_at: None,
         category: architecture.as_deref().map(categorize_model),
     })
+}
+
+/// Return whether a GGUF file name belongs to a dedicated speculative-decoding
+/// draft model (DSpark, DFlash, EAGLE-3) that cannot run standalone.
+pub fn is_draft_only_filename(filename_lower: &str) -> bool {
+    filename_lower.starts_with("dspark-")
+        || filename_lower.starts_with("dspark_")
+        || filename_lower.contains("-dspark-")
+        || filename_lower.contains("_dspark_")
+        || filename_lower.starts_with("dflash-")
+        || filename_lower.starts_with("dflash_")
+        || filename_lower.contains("-dflash-")
+        || filename_lower.contains("_dflash_")
+        || filename_lower.starts_with("eagle3-")
+        || filename_lower.starts_with("eagle3_")
+}
+
+/// Return whether a GGUF architecture is a dedicated speculative-decoding
+/// draft architecture that requires a target model (`--model-draft`).
+pub fn is_draft_only_architecture(arch: &str) -> bool {
+    matches!(
+        arch.to_ascii_lowercase().as_str(),
+        "dflash" | "dflash2" | "dspark" | "eagle3"
+    )
+}
+
+/// Sanitize and resolve a configured draft model path (stripping stray CR/LF
+/// from wrapped terminal pastes and resolving relative paths against `models_dir`).
+pub fn resolve_draft_model_path(raw: &str, models_dir: &Path) -> Option<String> {
+    let cleaned = raw.replace(['\r', '\n'], "");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        Some(trimmed.to_string())
+    } else {
+        Some(models_dir.join(path).to_string_lossy().to_string())
+    }
 }
 
 /// Return whether a GGUF architecture is a decision model (Clef and the
@@ -2015,5 +2141,48 @@ mod tests {
             detect_quantization("model-Q8_0_K.gguf"),
             Some("Q8_0_K".to_string())
         );
+    }
+
+    #[test]
+    fn resolve_draft_model_path_strips_newlines_and_resolves_relative() {
+        let models_dir = PathBuf::from("/home/user/.athenas/models");
+        assert_eq!(
+            resolve_draft_model_path(
+                "/home/user/.athenas/models/repo/dspark-Inkling-2-Mini-Q8_\n0.gguf\r\n",
+                &models_dir
+            ),
+            Some("/home/user/.athenas/models/repo/dspark-Inkling-2-Mini-Q8_0.gguf".to_string())
+        );
+        assert_eq!(
+            resolve_draft_model_path("repo/dspark-model.gguf", &models_dir),
+            Some("/home/user/.athenas/models/repo/dspark-model.gguf".to_string())
+        );
+        assert_eq!(resolve_draft_model_path(" \n\r ", &models_dir), None);
+    }
+
+    #[test]
+    fn list_draft_models_includes_dspark_first_and_excludes_from_main_list() {
+        let root =
+            std::env::temp_dir().join(format!("athenas-draft-test-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("org__repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let main = repo.join("Inkling-2-Mini.gguf");
+        let draft = repo.join("dspark-Inkling-2-Mini-Q8_0.gguf");
+        let mmproj = repo.join("mmproj-Inkling-2-Mini-BF16.gguf");
+        std::fs::write(&main, vec![0u8; 4096]).unwrap();
+        std::fs::write(&draft, vec![0u8; 1024]).unwrap();
+        std::fs::write(&mmproj, vec![0u8; 2048]).unwrap();
+
+        let reg = ModelRegistry::new(root.clone());
+        let locals = reg.list_local_models().unwrap();
+        assert_eq!(locals.len(), 1);
+        assert_eq!(locals[0].name, "Inkling-2-Mini.gguf");
+
+        let drafts = reg.list_draft_models().unwrap();
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[0].name, "dspark-Inkling-2-Mini-Q8_0.gguf");
+        assert_eq!(drafts[1].name, "Inkling-2-Mini.gguf");
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

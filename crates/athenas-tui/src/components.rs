@@ -2153,8 +2153,7 @@ fn render_server_telemetry_banner(f: &mut Frame, area: Rect, state: &ServerPanel
         .find(|g| Some(g.index) == state.gpu_device)
         .or_else(|| state.hardware.gpus.first())
     {
-        let v_total = gpu.vram_total_mb;
-        let v_used = gpu.vram_used_mb;
+        let (v_total, v_used) = gpu.effective_gpu_memory_mb();
         let v_free = v_total.saturating_sub(v_used);
         let v_pct = if v_total > 0 {
             ((v_used as f64 / v_total as f64) * 100.0).clamp(0.0, 100.0) as u16
@@ -2168,11 +2167,17 @@ fn render_server_telemetry_banner(f: &mut Frame, area: Rect, state: &ServerPanel
         } else {
             theme::REASONING
         };
+        let mem_label = if gpu.is_apu && gpu.gtt_total_mb > 0 {
+            "GPU"
+        } else {
+            "VRAM"
+        };
         let vram_gauge = Gauge::default()
             .gauge_style(Style::default().fg(v_color).bg(theme::BG_HIGHLIGHT))
             .percent(v_pct)
             .label(format!(
-                "VRAM {} free / {} ({})",
+                "{} {} free / {} ({})",
+                mem_label,
                 fmt_mb(v_free),
                 fmt_mb(v_total),
                 gpu.name
@@ -2680,20 +2685,28 @@ pub fn render_settings(f: &mut Frame, area: Rect, state: &SettingsState) {
             ));
         } else {
             for gpu in &hw.gpus {
+                let (eff_total, eff_used) = gpu.effective_gpu_memory_mb();
+                let summary = if gpu.is_apu && gpu.gtt_total_mb > 0 {
+                    format!(
+                        "{} ({} unified GPU, {} used)",
+                        gpu.name,
+                        fmt_mb(eff_total),
+                        fmt_mb(eff_used),
+                    )
+                } else {
+                    format!(
+                        "{} ({} VRAM, {} used)",
+                        gpu.name,
+                        fmt_mb(gpu.vram_total_mb),
+                        fmt_mb(gpu.vram_used_mb),
+                    )
+                };
                 lines.push(Line::from(vec![
                     Span::styled(
                         format!("   GPU {}: ", gpu.index),
                         Style::default().fg(theme::TEXT_MUTED),
                     ),
-                    Span::styled(
-                        format!(
-                            "{} ({} VRAM, {} used)",
-                            gpu.name,
-                            fmt_mb(gpu.vram_total_mb),
-                            fmt_mb(gpu.vram_used_mb),
-                        ),
-                        Style::default().fg(theme::REASONING),
-                    ),
+                    Span::styled(summary, Style::default().fg(theme::REASONING)),
                 ]));
             }
         }

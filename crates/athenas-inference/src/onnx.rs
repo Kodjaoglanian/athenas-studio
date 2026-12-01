@@ -1204,6 +1204,7 @@ impl Backend for OnnxBackend {
             context_size: s.context_size,
             gpu_layers: s.gpu_layers,
             backend_name: "onnx".to_string(),
+            draft_model: None,
         })
     }
 
