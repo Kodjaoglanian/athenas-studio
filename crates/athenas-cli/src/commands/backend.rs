@@ -138,7 +138,7 @@ pub async fn benchmark(model: Option<String>) -> Result<()> {
             lora_paths: Vec::new(),
             parallel_slots: 1,
             draft_model_path: None,
-            draft_max_tokens: 16,
+            draft_max_tokens: 4,
             draft_min_ctx: 512,
             auto_install_deps: config.inference.auto_install_deps,
         })

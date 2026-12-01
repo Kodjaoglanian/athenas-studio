@@ -69,8 +69,9 @@ pub struct InferenceConfig {
     /// Number of parallel decoding slots for batched inference
     #[serde(default = "default_parallel_slots_cfg")]
     pub parallel_slots: u32,
-    /// Path to a draft model for speculative decoding (relative to models_dir
-    /// or absolute). None = disabled.
+    /// Draft model for speculative decoding: None/"none" = disabled,
+    /// "auto" = auto-detect sibling dspark/dflash/eagle3, or a path
+    /// (relative to models_dir or absolute).
     #[serde(default)]
     pub draft_model: Option<String>,
     /// Maximum number of tokens the draft model can propose per step.
@@ -82,7 +83,7 @@ pub struct InferenceConfig {
 }
 
 fn default_draft_max_tokens_cfg() -> u32 {
-    16
+    4
 }
 
 fn default_draft_min_ctx_cfg() -> u32 {
@@ -398,7 +399,7 @@ impl Default for AppConfig {
                 lora_paths: Vec::new(),
                 parallel_slots: 4,
                 draft_model: None,
-                draft_max_tokens: 16,
+                draft_max_tokens: 4,
                 draft_min_ctx: 512,
             },
             server: ServerConfig {

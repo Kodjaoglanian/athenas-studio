@@ -36,9 +36,13 @@ pub async fn run(
         mmproj_path: None,
         lora_paths: Vec::new(),
         parallel_slots: 1,
-        draft_model_path: None,
-        draft_max_tokens: 16,
-        draft_min_ctx: 512,
+        draft_model_path: config
+            .inference
+            .draft_model
+            .as_deref()
+            .and_then(|p| athenas_core::resolve_draft_model_path(p, &config.paths.models_dir)),
+        draft_max_tokens: config.inference.draft_max_tokens,
+        draft_min_ctx: config.inference.draft_min_ctx,
         auto_install_deps: config.inference.auto_install_deps,
     };
 

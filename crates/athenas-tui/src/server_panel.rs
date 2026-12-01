@@ -927,7 +927,9 @@ impl ServerPanelState {
             }
             ConfigField::DraftModel => {
                 let display = if self.draft_model.is_empty() {
-                    "(auto / none)".to_string()
+                    "(none)".to_string()
+                } else if self.draft_model.eq_ignore_ascii_case("auto") {
+                    "auto (sibling dspark/dflash)".to_string()
                 } else {
                     std::path::Path::new(&self.draft_model)
                         .file_name()
@@ -935,11 +937,7 @@ impl ServerPanelState {
                         .unwrap_or(&self.draft_model)
                         .to_string()
                 };
-                if self.draft_candidates.is_empty() {
-                    display
-                } else {
-                    format!("◀ {} ▶", display)
-                }
+                format!("◀ {} ▶", display)
             }
             ConfigField::DraftMaxTokens => self.draft_max_tokens.to_string(),
             ConfigField::DraftMinCtx => self.draft_min_ctx.to_string(),
@@ -1067,9 +1065,11 @@ impl ServerPanelState {
             ConfigField::ParallelSlots => "Parallel decoding slots (1=safe, 4=fast but more RAM)",
             ConfigField::LoraPaths => "Comma-separated paths to .gguf LoRA adapter files",
             ConfigField::DraftModel => {
-                "Left/Right to select draft model (Enter to edit path); auto-detects sibling dspark/dflash when empty"
+                "Left/Right: (none)=off, auto=sibling dspark/dflash, or pick draft GGUF (Enter: custom path)"
             }
-            ConfigField::DraftMaxTokens => "Max tokens draft model proposes per step (8-64)",
+            ConfigField::DraftMaxTokens => {
+                "Max tokens draft model proposes per step (default 4; 3-7 for dspark)"
+            }
             ConfigField::DraftMinCtx => "Minimum context size for draft model",
             ConfigField::VectorStoreEnabled => "Enable integrated vector store for RAG",
             ConfigField::VectorStoreMaxDocs => "Max documents (0 = unlimited)",
@@ -1301,7 +1301,16 @@ impl ServerPanelState {
                 self.lora_paths = value.to_string();
             }
             ConfigField::DraftModel => {
-                self.draft_model = value.to_string();
+                if value.is_empty()
+                    || value.eq_ignore_ascii_case("none")
+                    || value.eq_ignore_ascii_case("off")
+                {
+                    self.draft_model.clear();
+                } else if value.eq_ignore_ascii_case("auto") {
+                    self.draft_model = "auto".to_string();
+                } else {
+                    self.draft_model = value.to_string();
+                }
             }
             ConfigField::DraftMaxTokens => {
                 let n = value.parse::<u32>().map_err(|_| "Must be 1-256")?;
@@ -1408,22 +1417,16 @@ impl ServerPanelState {
         next
     }
 
-    /// Cycle `draft_model` through `(auto / none)` and all local `.gguf` draft
-    /// candidates (dedicated `dspark`/`dflash` files first). Returns a concise
-    /// display name for the status bar.
+    /// Cycle `draft_model` through `(none)` (off), `auto` (sibling dspark/dflash),
+    /// and all local `.gguf` draft candidates (dedicated `dspark`/`dflash` files
+    /// first). Returns a concise display name for the status bar.
     pub fn cycle_draft_model(&mut self, forward: bool) -> String {
-        if self.draft_candidates.is_empty() {
-            return if self.draft_model.is_empty() {
-                "(auto / none)".to_string()
-            } else {
-                self.draft_model.clone()
-            };
-        }
-
-        // Index 0 = "" (auto / none), indices 1..=len = draft_candidates[idx - 1].
-        let total = self.draft_candidates.len() + 1;
+        // Index 0 = "" (disabled), index 1 = "auto", indices 2.. = draft_candidates[idx - 2].
+        let total = self.draft_candidates.len() + 2;
         let current_idx = if self.draft_model.is_empty() {
             0
+        } else if self.draft_model.eq_ignore_ascii_case("auto") {
+            1
         } else {
             self.draft_candidates
                 .iter()
@@ -1431,7 +1434,7 @@ impl ServerPanelState {
                     let p = m.file_path.to_string_lossy();
                     p == self.draft_model || m.name == self.draft_model || m.id == self.draft_model
                 })
-                .map(|i| i + 1)
+                .map(|i| i + 2)
                 .unwrap_or(0)
         };
 
@@ -1443,13 +1446,20 @@ impl ServerPanelState {
             current_idx - 1
         };
 
-        if next_idx == 0 {
-            self.draft_model.clear();
-            "(auto / none)".to_string()
-        } else {
-            let chosen = &self.draft_candidates[next_idx - 1];
-            self.draft_model = chosen.file_path.to_string_lossy().to_string();
-            chosen.name.clone()
+        match next_idx {
+            0 => {
+                self.draft_model.clear();
+                "(none)".to_string()
+            }
+            1 => {
+                self.draft_model = "auto".to_string();
+                "auto (sibling dspark/dflash)".to_string()
+            }
+            idx => {
+                let chosen = &self.draft_candidates[idx - 2];
+                self.draft_model = chosen.file_path.to_string_lossy().to_string();
+                chosen.name.clone()
+            }
         }
     }
 
@@ -1967,14 +1977,23 @@ mod tests {
 
         assert_eq!(
             state.cycle_draft_model(true),
+            "auto (sibling dspark/dflash)"
+        );
+        assert_eq!(state.draft_model, "auto");
+        assert_eq!(
+            state.cycle_draft_model(true),
             "dspark-Inkling-2-Mini-Q8_0.gguf"
         );
         assert_eq!(state.draft_model, "/models/dspark-Inkling-2-Mini-Q8_0.gguf");
-        assert_eq!(state.cycle_draft_model(true), "(auto / none)");
+        assert_eq!(state.cycle_draft_model(true), "(none)");
         assert!(state.draft_model.is_empty());
         assert_eq!(
             state.cycle_draft_model(false),
             "dspark-Inkling-2-Mini-Q8_0.gguf"
+        );
+        assert_eq!(
+            state.cycle_draft_model(false),
+            "auto (sibling dspark/dflash)"
         );
 
         // Pasted wrapped paths with embedded newlines must be sanitized on save.
@@ -1986,5 +2005,13 @@ mod tests {
         state.edit_buffer = "/models/dspark-Inkling-2-Mini-Q8_\n0.gguf\r\n".to_string();
         assert!(state.save_edit().is_ok());
         assert_eq!(state.draft_model, "/models/dspark-Inkling-2-Mini-Q8_0.gguf");
+
+        state.edit_buffer = "none".to_string();
+        assert!(state.save_edit().is_ok());
+        assert!(state.draft_model.is_empty());
+
+        state.edit_buffer = "AUTO".to_string();
+        assert!(state.save_edit().is_ok());
+        assert_eq!(state.draft_model, "auto");
     }
 }

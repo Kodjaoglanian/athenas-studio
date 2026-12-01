@@ -510,23 +510,17 @@ impl LlamaCppBackend {
             }
         }
 
-        // Speculative decoding with a draft model: use configured draft model
-        // (sanitizing any stray CR/LF from wrapped terminal pastes) or auto-detect
-        // a sibling dedicated draft GGUF (dspark / dflash / eagle3) in the same
-        // directory, mirroring auto_detect_mmproj().
+        // Speculative decoding with a draft model:
+        // - None / "" / "none" / "off" → disabled (no surprise auto-activation
+        //   on compute-bound iGPUs where speculative verification is slower)
+        // - "auto" → opt-in sibling dspark/dflash/eagle3 auto-detection
+        // - explicit path → sanitized and used directly
         self.active_draft_model = None;
-        let resolved_draft = config
-            .draft_model_path
-            .as_deref()
-            .map(|p| p.replace(['\r', '\n'], "").trim().to_string())
-            .filter(|p| !p.is_empty())
-            .or_else(|| {
-                if self.embedding_mode || self.decision_mode {
-                    None
-                } else {
-                    auto_detect_draft_model(&config.model_path)
-                }
-            });
+        let resolved_draft = resolve_effective_draft_model(
+            config.draft_model_path.as_deref(),
+            &config.model_path,
+            self.embedding_mode || self.decision_mode,
+        );
         if let Some(draft_path) = resolved_draft {
             if std::path::Path::new(&draft_path).exists() {
                 info!(
@@ -1141,9 +1135,8 @@ impl Backend for LlamaCppBackend {
                     if athenas_core::is_draft_only_architecture(arch) {
                         return Err(AthenasError::Backend(format!(
                             "This file uses the '{}' speculative-decoding draft architecture and \
-                             cannot be loaded standalone. Load the main target model instead \
-                             (sibling dspark/dflash drafts are auto-detected, or set Draft Model \
-                             in Server → Advanced).",
+                             cannot be loaded standalone. Load the main target model instead, and \
+                             choose 'auto' or this draft file under Server → Advanced → Draft Model.",
                             arch
                         )));
                     }
@@ -2191,6 +2184,31 @@ fn auto_detect_mmproj(model_path: &str) -> Option<String> {
 
 /// Auto-detect a dedicated speculative-decoding draft GGUF (DSpark / DFlash /
 /// EAGLE-3) sitting in the same directory as the target model.
+/// Resolve the effective draft model path for a `llama-server` launch:
+/// - `None` / `""` / `"none"` / `"off"` → `None` (explicitly disabled)
+/// - `"auto"` → sibling `dspark`/`dflash`/`eagle3` auto-detection
+/// - any other non-empty string → sanitized explicit path
+fn resolve_effective_draft_model(
+    configured: Option<&str>,
+    model_path: &str,
+    disabled_for_mode: bool,
+) -> Option<String> {
+    if disabled_for_mode {
+        return None;
+    }
+    let cleaned = configured?.replace(['\r', '\n'], "").trim().to_string();
+    if cleaned.is_empty()
+        || cleaned.eq_ignore_ascii_case("none")
+        || cleaned.eq_ignore_ascii_case("off")
+    {
+        None
+    } else if cleaned.eq_ignore_ascii_case("auto") {
+        auto_detect_draft_model(model_path)
+    } else {
+        Some(cleaned)
+    }
+}
+
 fn auto_detect_draft_model(model_path: &str) -> Option<String> {
     let path = std::path::Path::new(model_path);
     let dir = path.parent()?;
@@ -2493,6 +2511,42 @@ mod tests {
         assert_ne!(
             auto_detect_draft_model(dspark.to_str().unwrap()),
             Some(dspark.to_string_lossy().to_string())
+        );
+
+        // None / "none" / "off" keep draft strictly disabled even when a sibling dspark exists
+        assert_eq!(
+            resolve_effective_draft_model(None, main_model.to_str().unwrap(), false),
+            None
+        );
+        assert_eq!(
+            resolve_effective_draft_model(Some(""), main_model.to_str().unwrap(), false),
+            None
+        );
+        assert_eq!(
+            resolve_effective_draft_model(Some("none"), main_model.to_str().unwrap(), false),
+            None
+        );
+        assert_eq!(
+            resolve_effective_draft_model(Some("off"), main_model.to_str().unwrap(), false),
+            None
+        );
+        // "auto" opts into sibling dspark/dflash detection (unless disabled for mode)
+        assert_eq!(
+            resolve_effective_draft_model(Some("auto"), main_model.to_str().unwrap(), false),
+            Some(dspark.to_string_lossy().to_string())
+        );
+        assert_eq!(
+            resolve_effective_draft_model(Some("auto"), main_model.to_str().unwrap(), true),
+            None
+        );
+        // Explicit path is sanitized and preserved
+        assert_eq!(
+            resolve_effective_draft_model(
+                Some("/models/dspark-\nQ8_0.gguf\r\n"),
+                main_model.to_str().unwrap(),
+                false
+            ),
+            Some("/models/dspark-Q8_0.gguf".to_string())
         );
     }
 

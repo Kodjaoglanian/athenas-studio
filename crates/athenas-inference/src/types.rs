@@ -267,7 +267,7 @@ pub struct ModelLoadConfig {
 }
 
 fn default_draft_max_tokens() -> u32 {
-    16
+    4
 }
 
 fn default_draft_min_ctx() -> u32 {
@@ -301,7 +301,7 @@ impl Default for ModelLoadConfig {
             lora_paths: Vec::new(),
             parallel_slots: 4,
             draft_model_path: None,
-            draft_max_tokens: 16,
+            draft_max_tokens: 4,
             draft_min_ctx: 512,
             auto_install_deps: false,
         }

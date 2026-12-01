@@ -584,13 +584,21 @@ pub fn is_draft_only_architecture(arch: &str) -> bool {
     )
 }
 
-/// Sanitize and resolve a configured draft model path (stripping stray CR/LF
-/// from wrapped terminal pastes and resolving relative paths against `models_dir`).
+/// Sanitize and resolve a configured draft model setting:
+/// - empty / `"none"` / `"off"` → `None` (disabled)
+/// - `"auto"` → `Some("auto")` (opt-in sibling dspark/dflash/eagle3 detection)
+/// - relative or absolute path → resolved path (with stray CR/LF stripped)
 pub fn resolve_draft_model_path(raw: &str, models_dir: &Path) -> Option<String> {
     let cleaned = raw.replace(['\r', '\n'], "");
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
         return None;
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Some("auto".to_string());
     }
     let path = Path::new(trimmed);
     if path.is_absolute() {
@@ -2158,6 +2166,16 @@ mod tests {
             Some("/home/user/.athenas/models/repo/dspark-model.gguf".to_string())
         );
         assert_eq!(resolve_draft_model_path(" \n\r ", &models_dir), None);
+        assert_eq!(resolve_draft_model_path("none", &models_dir), None);
+        assert_eq!(resolve_draft_model_path("OFF", &models_dir), None);
+        assert_eq!(
+            resolve_draft_model_path("auto", &models_dir),
+            Some("auto".to_string())
+        );
+        assert_eq!(
+            resolve_draft_model_path(" AUTO\n", &models_dir),
+            Some("auto".to_string())
+        );
     }
 
     #[test]
