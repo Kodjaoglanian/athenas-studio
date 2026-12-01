@@ -207,10 +207,31 @@ fn detect_nvidia() -> bool {
 fn detect_amd() -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("rocm-smi")
+        if std::process::Command::new("rocm-smi")
             .arg("--showproductname")
             .output()
             .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        // Fallback: check Linux DRM sysfs for AMD PCI vendor (0x1002) so
+        // Mesa/RADV systems without ROCm still recognize AMD GPUs.
+        std::fs::read_dir("/sys/class/drm")
+            .map(|entries| {
+                entries.flatten().any(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let is_card = name
+                        .strip_prefix("card")
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+                    if !is_card {
+                        return false;
+                    }
+                    std::fs::read_to_string(e.path().join("device/vendor"))
+                        .map(|v| v.trim().eq_ignore_ascii_case("0x1002"))
+                        .unwrap_or(false)
+                })
+            })
             .unwrap_or(false)
     }
     #[cfg(target_os = "windows")]

@@ -596,7 +596,7 @@ Config file: `~/.athenas/config.toml`
 Models directory: `~/.athenas/models/`
 
 ```toml
-version = "0.10.2"
+version = "0.10.3"
 
 [paths]
 models_dir = "~/.athenas/models"

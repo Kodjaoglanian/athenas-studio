@@ -190,25 +190,44 @@ pub fn is_apu_name(name: &str) -> bool {
     let name_lower = name.to_lowercase();
     const APU_INDICATORS: &[&str] = &[
         "radeon graphics", // Generic AMD APU
+        "radeon 660m",     // Rembrandt
         "radeon 680m",     // Phoenix/Raphael
+        "radeon 740m",     // Phoenix
+        "radeon 760m",     // Phoenix
         "radeon 780m",     // Phoenix
+        "radeon 840m",     // Krackan
+        "radeon 860m",     // Krackan
         "radeon 880m",     // Strix
         "radeon 890m",     // Strix Halo
+        "radeon 8050s",    // Strix Halo
+        "radeon 8060s",    // Strix Halo
         "radeon vega",     // Renoir/Cezanne/Barcelo
         "vega graphics",
         "radeon(tm) graphics",
-        "strix",     // Strix APU codename
-        "phoenix",   // Phoenix APU codename
-        "renoir",    // Renoir APU codename
-        "cezanne",   // Cezanne APU codename
-        "barcelo",   // Barcelo APU codename
-        "raphael",   // Raphael APU codename
-        "rembrandt", // Rembrandt APU codename
-        "mendocino", // Mendocino APU codename
-        "dragon",    // Dragon Range APU codename
+        "strix",         // Strix APU codename
+        "phoenix",       // Phoenix APU codename
+        "hawk point",    // Hawk Point APU codename
+        "krackan",       // Krackan Point APU codename
+        "granite ridge", // Granite Ridge integrated GPU
+        "renoir",        // Renoir APU codename
+        "cezanne",       // Cezanne APU codename
+        "barcelo",       // Barcelo APU codename
+        "raphael",       // Raphael APU codename
+        "rembrandt",     // Rembrandt APU codename
+        "mendocino",     // Mendocino APU codename
+        "lucien",        // Lucienne APU codename
+        "lucienne",      // Lucienne APU codename
+        "picasso",       // Picasso APU codename
+        "raven",         // Raven Ridge APU codename
+        "van gogh",      // Steam Deck APU codename
+        "vangogh",       // Steam Deck APU codename
+        "dragon",        // Dragon Range APU codename
         "phoenix range",
         "intel(r) iris(r) xe",   // Intel Iris Xe integrated
+        "iris xe",               // Intel Iris Xe integrated (lspci)
+        "iris plus",             // Intel Iris Plus integrated
         "intel(r) uhd graphics", // Intel UHD integrated
+        "uhd graphics",          // Intel UHD integrated (lspci)
         "intel(r) hd graphics",  // Intel HD integrated
         "mali",                  // ARM Mali integrated
         "adreno",                // Qualcomm Adreno integrated
@@ -275,6 +294,18 @@ impl HardwareDetector {
                 info!("Found {} AMD GPU(s) with ROCm support", amd_gpus.len());
             }
             gpus.extend(amd_gpus);
+        }
+
+        // Fallback on Linux: detect GPUs via DRM sysfs (/sys/class/drm/card*/device).
+        // Covers AMD Mesa/RADV (amdgpu without ROCm), Intel Arc/Iris/UHD (i915/xe),
+        // and NVIDIA without nvidia-smi, skipping vendors already discovered above.
+        #[cfg(target_os = "linux")]
+        {
+            let drm_gpus = detect_drm_gpus_linux(&gpus);
+            if !drm_gpus.is_empty() {
+                info!("Found {} GPU(s) via Linux DRM sysfs", drm_gpus.len());
+                gpus.extend(drm_gpus);
+            }
         }
 
         // Detect Vulkan support
@@ -579,6 +610,198 @@ fn detect_amd_gpus_windows() -> std::result::Result<Vec<GpuInfo>, ()> {
     Ok(gpus)
 }
 
+#[cfg(target_os = "linux")]
+fn detect_drm_gpus_linux(existing: &[GpuInfo]) -> Vec<GpuInfo> {
+    detect_drm_gpus_from_dir(std::path::Path::new("/sys/class/drm"), existing, |slot| {
+        let output = Command::new("lspci").args(["-s", slot]).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        stdout.lines().next().and_then(parse_lspci_gpu_name)
+    })
+}
+
+/// Clean an `lspci -s <slot>` line into a concise GPU name.
+///
+/// Example:
+/// `05:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] Barcelo (rev c4)`
+/// -> `AMD Barcelo`
+#[cfg(any(test, target_os = "linux"))]
+fn parse_lspci_gpu_name(line: &str) -> Option<String> {
+    let (_, after_colon) = line.split_once(": ")?;
+    let mut name = after_colon.trim();
+    if let Some(rev_idx) = name.rfind(" (rev ") {
+        if name.ends_with(')') {
+            name = name[..rev_idx].trim();
+        }
+    }
+    if name.is_empty() {
+        return None;
+    }
+    let cleaned = if let Some(rest) = name.strip_prefix("Advanced Micro Devices, Inc. [AMD/ATI] ") {
+        format!("AMD {}", rest)
+    } else if let Some(rest) = name.strip_prefix("Advanced Micro Devices, Inc. ") {
+        format!("AMD {}", rest)
+    } else if let Some(rest) = name.strip_prefix("NVIDIA Corporation ") {
+        format!("NVIDIA {}", rest)
+    } else if let Some(rest) = name.strip_prefix("Intel Corporation ") {
+        format!("Intel {}", rest)
+    } else {
+        name.to_string()
+    };
+    Some(cleaned)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn detect_drm_gpus_from_dir<F>(
+    drm_dir: &std::path::Path,
+    existing: &[GpuInfo],
+    mut name_lookup: F,
+) -> Vec<GpuInfo>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    const SKIP_DRIVERS: &[&str] = &[
+        "simple-framebuffer",
+        "vkms",
+        "virtio-pci",
+        "bochs-drm",
+        "ast",
+        "mgag200",
+        "cirrus",
+        "qxl",
+        "vmwgfx",
+    ];
+
+    let Ok(entries) = std::fs::read_dir(drm_dir) else {
+        return Vec::new();
+    };
+
+    // Collect `cardN` entries (ignoring connectors like `card1-DP-1` and `renderD128`).
+    let mut cards: Vec<(u32, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(num_str) = name.strip_prefix("card") {
+            if !num_str.is_empty() && num_str.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(num) = num_str.parse::<u32>() {
+                    cards.push((num, entry.path()));
+                }
+            }
+        }
+    }
+    cards.sort_by_key(|(num, _)| *num);
+
+    let has_existing_nvidia = existing.iter().any(|g| g.vendor == GpuVendor::Nvidia);
+    let has_existing_amd = existing.iter().any(|g| g.vendor == GpuVendor::Amd);
+
+    let mut next_index = existing
+        .iter()
+        .map(|g| g.index.saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    let mut gpus = Vec::new();
+
+    for (_card_num, card_path) in cards {
+        let dev_dir = card_path.join("device");
+        let Ok(vendor_raw) = std::fs::read_to_string(dev_dir.join("vendor")) else {
+            continue;
+        };
+        let vendor = match vendor_raw.trim().to_ascii_lowercase().as_str() {
+            "0x1002" => GpuVendor::Amd,
+            "0x10de" => GpuVendor::Nvidia,
+            "0x8086" => GpuVendor::Intel,
+            _ => continue,
+        };
+
+        // Avoid duplicates when nvidia-smi or rocm-smi already reported this vendor.
+        if (vendor == GpuVendor::Nvidia && has_existing_nvidia)
+            || (vendor == GpuVendor::Amd && has_existing_amd)
+        {
+            continue;
+        }
+
+        // If PCI class is exposed, require a display controller (0x03xxxx).
+        if let Ok(class_raw) = std::fs::read_to_string(dev_dir.join("class")) {
+            let class_hex = class_raw.trim().to_ascii_lowercase();
+            if !class_hex.starts_with("0x03") {
+                continue;
+            }
+        }
+
+        let uevent = std::fs::read_to_string(dev_dir.join("uevent")).unwrap_or_default();
+        let mut driver = String::new();
+        let mut slot = String::new();
+        let mut pci_id = String::new();
+        for line in uevent.lines() {
+            if let Some(v) = line.strip_prefix("DRIVER=") {
+                driver = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("PCI_SLOT_NAME=") {
+                slot = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("PCI_ID=") {
+                pci_id = v.trim().to_string();
+            }
+        }
+
+        if !driver.is_empty()
+            && SKIP_DRIVERS
+                .iter()
+                .any(|skip| driver.eq_ignore_ascii_case(skip))
+        {
+            continue;
+        }
+
+        let name = if !slot.is_empty() {
+            name_lookup(&slot)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            if pci_id.is_empty() {
+                format!("{} GPU", vendor)
+            } else {
+                format!("{} GPU ({})", vendor, pci_id)
+            }
+        });
+
+        let read_mb = |filename: &str| -> u64 {
+            std::fs::read_to_string(dev_dir.join(filename))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|b| b / (1024 * 1024))
+                .unwrap_or(0)
+        };
+
+        let vram_total_mb = read_mb("mem_info_vram_total");
+        let vram_used_mb = read_mb("mem_info_vram_used");
+
+        let is_apu = is_apu_name(&name)
+            || match vendor {
+                GpuVendor::Amd => vram_total_mb > 0 && vram_total_mb < 1024,
+                GpuVendor::Intel => vram_total_mb == 0,
+                _ => false,
+            };
+
+        gpus.push(GpuInfo {
+            index: next_index,
+            name,
+            vendor,
+            vram_total_mb,
+            vram_used_mb,
+            driver_version: if driver.is_empty() {
+                "DRM".to_string()
+            } else {
+                driver
+            },
+            compute_capability: None,
+            is_apu,
+        });
+        next_index += 1;
+    }
+
+    gpus
+}
+
 fn detect_vulkan() -> bool {
     if cfg!(target_os = "linux") {
         // Method 1: try vulkaninfo
@@ -594,8 +817,11 @@ fn detect_vulkan() -> bool {
         let lib_paths = [
             "/usr/lib/x86_64-linux-gnu/libvulkan.so",
             "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
             "/usr/lib/libvulkan.so",
             "/usr/lib/libvulkan.so.1",
+            "/usr/lib64/libvulkan.so",
+            "/usr/lib64/libvulkan.so.1",
             "/usr/local/lib/libvulkan.so",
             "/lib/x86_64-linux-gnu/libvulkan.so.1",
             "/lib/libvulkan.so.1",
@@ -753,5 +979,104 @@ mod tests {
         let h = hw(64 * 1024, vec![gpu(8192, 0, false), gpu(512, 0, true)]);
         let layers = HardwareDetector::recommend_gpu_layers(&h, 12.0);
         assert!(layers > 0, "expected partial offload, got {layers}");
+    }
+
+    #[test]
+    fn parse_lspci_gpu_name_normalizes_vendors_and_strips_rev() {
+        assert_eq!(
+            parse_lspci_gpu_name(
+                "05:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] Barcelo (rev c4)"
+            )
+            .as_deref(),
+            Some("AMD Barcelo")
+        );
+        assert_eq!(
+            parse_lspci_gpu_name(
+                "00:02.0 VGA compatible controller: Intel Corporation Alder Lake-P GT2 [Iris Xe Graphics] (rev 0c)"
+            )
+            .as_deref(),
+            Some("Intel Alder Lake-P GT2 [Iris Xe Graphics]")
+        );
+        assert_eq!(
+            parse_lspci_gpu_name(
+                "01:00.0 3D controller: NVIDIA Corporation AD107M [GeForce RTX 4060 Max-Q / Mobile] (rev a1)"
+            )
+            .as_deref(),
+            Some("NVIDIA AD107M [GeForce RTX 4060 Max-Q / Mobile]")
+        );
+    }
+
+    #[test]
+    fn detect_drm_gpus_from_dir_discovers_amd_apu_and_intel_and_skips_virtual() {
+        let dir = std::env::temp_dir().join(format!("athenas-drm-test-{}", uuid::Uuid::new_v4()));
+        // card1: AMD Barcelo APU (3GB UMA VRAM, amdgpu)
+        let card1 = dir.join("card1/device");
+        std::fs::create_dir_all(&card1).unwrap();
+        std::fs::write(card1.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(card1.join("class"), "0x030000\n").unwrap();
+        std::fs::write(card1.join("mem_info_vram_total"), "3221225472\n").unwrap();
+        std::fs::write(card1.join("mem_info_vram_used"), "1048576000\n").unwrap();
+        std::fs::write(
+            card1.join("uevent"),
+            "DRIVER=amdgpu\nPCI_ID=1002:15E7\nPCI_SLOT_NAME=0000:05:00.0\n",
+        )
+        .unwrap();
+
+        // Connector entry that must be ignored
+        std::fs::create_dir_all(dir.join("card1-DP-1/device")).unwrap();
+
+        // card2: Intel integrated GPU (no mem_info_vram_total)
+        let card2 = dir.join("card2/device");
+        std::fs::create_dir_all(&card2).unwrap();
+        std::fs::write(card2.join("vendor"), "0x8086\n").unwrap();
+        std::fs::write(card2.join("class"), "0x030000\n").unwrap();
+        std::fs::write(
+            card2.join("uevent"),
+            "DRIVER=i915\nPCI_ID=8086:46A6\nPCI_SLOT_NAME=0000:00:02.0\n",
+        )
+        .unwrap();
+
+        // card3: Virtual QEMU/bochs adapter that must be ignored
+        let card3 = dir.join("card3/device");
+        std::fs::create_dir_all(&card3).unwrap();
+        std::fs::write(card3.join("vendor"), "0x1234\n").unwrap();
+        std::fs::write(card3.join("uevent"), "DRIVER=bochs-drm\n").unwrap();
+
+        let gpus = detect_drm_gpus_from_dir(&dir, &[], |slot| match slot {
+            "0000:05:00.0" => Some("AMD Barcelo".to_string()),
+            "0000:00:02.0" => Some("Intel Alder Lake-P [Iris Xe Graphics]".to_string()),
+            _ => None,
+        });
+
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].index, 0);
+        assert_eq!(gpus[0].name, "AMD Barcelo");
+        assert_eq!(gpus[0].vendor, GpuVendor::Amd);
+        assert_eq!(gpus[0].vram_total_mb, 3072);
+        assert_eq!(gpus[0].vram_used_mb, 1000);
+        assert_eq!(gpus[0].driver_version, "amdgpu");
+        assert!(gpus[0].is_apu);
+
+        assert_eq!(gpus[1].index, 1);
+        assert_eq!(gpus[1].vendor, GpuVendor::Intel);
+        assert!(gpus[1].is_apu);
+
+        // Deduplication: if AMD was already detected via rocm-smi, skip AMD DRM card.
+        let existing_amd = vec![GpuInfo {
+            index: 0,
+            name: "Radeon RX 7900 XTX".to_string(),
+            vendor: GpuVendor::Amd,
+            vram_total_mb: 24576,
+            vram_used_mb: 0,
+            driver_version: "ROCm".to_string(),
+            compute_capability: None,
+            is_apu: false,
+        }];
+        let deduped = detect_drm_gpus_from_dir(&dir, &existing_amd, |_| None);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].vendor, GpuVendor::Intel);
+        assert_eq!(deduped[0].index, 1);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
