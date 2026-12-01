@@ -121,18 +121,8 @@ impl WhisperBackend {
             cmd.arg("--max-len").arg(max_len.to_string());
         }
 
-        // Set LD_LIBRARY_PATH on Unix so it finds shared libs
-        #[cfg(unix)]
-        if let Some(parent) = self.cli_path.parent() {
-            let lib_path = parent.to_string_lossy().to_string();
-            let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-            let new_ld_path = if existing.is_empty() {
-                lib_path
-            } else {
-                format!("{}:{}", lib_path, existing)
-            };
-            cmd.env("LD_LIBRARY_PATH", new_ld_path);
-        }
+        // Configure LD_LIBRARY_PATH / DYLD_LIBRARY_PATH on Unix so it finds shared libs
+        crate::backend_setup::apply_library_path_env(&mut cmd, &self.cli_path);
 
         // Prevent console window on Windows
         #[cfg(windows)]

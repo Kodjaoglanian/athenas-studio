@@ -306,12 +306,17 @@ Config: `[server.otel]` in `config.toml` — `enabled`, `endpoint`,
   `LlamaCppBackend::load_model` before spawning llama-server. It stream-reads
   the header and rejects truncated/corrupt files: unreadable tensor infos,
   layers declared by `{arch}.block_count` missing from the tensor list
-  (the `check_tensor_dims: tensor 'blk.N.attn_norm.weight' not found` crash),
-  non-uniform `attn_norm` coverage, and file size below the largest declared
-  tensor extent. Errors tell the user to re-download — without it
-  llama-server crash-loops with cryptic errors. MTP/nextn tail layers
-  (`{arch}.nextn_predict_layers`) are excluded — converters legitimately
-  omit them (qwen35 writes block_count=33 with only blk.0..31 tensors).
+  (accepting `blk.{i}.*`, `enc.blk.{i}.*`, and `dec.blk.{i}.*`, skipping
+  per-layer completeness on multi-shard `split.count > 1` files), and file
+  size below the largest declared tensor extent. It intentionally does **not**
+  require uniform `blk.{i}.attn_norm.weight` across all layers because hybrid
+  and non-standard architectures (`inkling2_loop`, `nemotron_h`, `deci`,
+  `jamba`, `lfm2`, `qwen3next`, etc.) legitimately use per-projection norms
+  (`attn_q_inp_norm`), SSM norms, or FFN-only layers. Errors tell the user to
+  re-download — without it llama-server crash-loops with cryptic errors.
+  MTP/nextn tail layers (`{arch}.nextn_predict_layers`) are excluded —
+  converters legitimately omit them (qwen35 writes block_count=33 with only
+  blk.0..31 tensors).
 - **Phantom MTP repair**: `athenas_core::fix_gguf_phantom_mtp(path)` runs
   after validation in `load_model`. qwen35/qwen3next converters declare
   `nextn_predict_layers` inside `block_count` without writing the MTP

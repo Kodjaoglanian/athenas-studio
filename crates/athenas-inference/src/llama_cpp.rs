@@ -209,8 +209,8 @@ impl LlamaCppBackend {
 
         // 2. Check PATH (which::which adds .exe automatically on Windows)
         for cmd in &["llama-server", "llama_server", "server"] {
-            if which::which(cmd).is_ok() {
-                return Some(cmd.to_string());
+            if let Ok(resolved) = which::which(cmd) {
+                return Some(resolved.to_string_lossy().to_string());
             }
         }
 
@@ -236,85 +236,31 @@ impl LlamaCppBackend {
 
     async fn start_server(&mut self, config: &ModelLoadConfig) -> Result<()> {
         let server_bin = if let Some(path) = self.find_llama_server() {
-            // Managed ~/.athenas installs: always re-check the preferred GPU
-            // variant (e.g. switch from broken Windows HIP to Vulkan).
-            if path.contains(".athenas") {
+            // Managed ~/.athenas installs: repair SONAME symlinks, verify the
+            // binary, and re-check the preferred GPU variant cleanly.
+            if is_managed_server_bin(&path) {
                 let ensured =
                     crate::backend_setup::ensure_llama_server(config.auto_install_deps).await?;
                 ensured.to_string_lossy().to_string()
             } else {
-                // Validate: check for shared libs next to the binary on Linux/macOS
-                let p = std::path::Path::new(&path);
-                if let Some(parent) = p.parent() {
-                    let needs_lib =
-                        std::env::consts::OS == "linux" || std::env::consts::OS == "macos";
-                    let has_lib = if std::env::consts::OS == "linux" {
-                        std::fs::read_dir(parent)
-                            .map(|entries| {
-                                entries.filter_map(|e| e.ok()).any(|e| {
-                                    e.file_name().to_string_lossy().starts_with("libllama")
-                                })
-                            })
-                            .unwrap_or(false)
-                    } else if std::env::consts::OS == "macos" {
-                        std::fs::read_dir(parent)
-                            .map(|entries| {
-                                entries
-                                    .filter_map(|e| e.ok())
-                                    .any(|e| e.file_name().to_string_lossy().ends_with(".dylib"))
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        true
-                    };
-
-                    // Check if GPU variant is needed but binary is CPU-only
-                    let needs_gpu = config.gpu_layers != 0
-                        && config.gpu_runtime != athenas_core::GpuRuntime::Cpu;
-                    let variant_marker = parent.join(".llama-server-variant");
-                    let current_variant =
-                        std::fs::read_to_string(&variant_marker).unwrap_or_default();
-                    // No marker = old install (before v0.7.22) = CPU-only binary
-                    let variant_is_cpu = current_variant.trim().is_empty()
-                        || current_variant.contains("bin-ubuntu-x64")
-                        || current_variant.contains("bin-win-cpu");
-                    let needs_redownload_for_gpu =
-                        needs_gpu && variant_is_cpu && is_managed_server_bin(&path);
-
-                    if needs_redownload_for_gpu {
-                        info!(
-                        "llama-server is CPU-only but GPU is configured (gpu_layers={}, runtime={:?}) — \
-                         re-downloading with GPU support...",
-                        config.gpu_layers, config.gpu_runtime
-                    );
-                        let new_path = crate::backend_setup::force_redownload_llama_server(
-                            config.auto_install_deps,
-                        )
-                        .await?;
-                        new_path.to_string_lossy().to_string()
-                    } else if needs_lib && !has_lib {
-                        // Binary exists but shared libs are missing — force re-download
-                        info!("llama-server found but shared libs missing, re-downloading...");
-                        // Only delete if it's in our bin dir (don't touch system installs)
-                        if path.contains(".athenas") {
-                            let _ = std::fs::remove_file(&path);
-                            // Also clean up old .so files
-                            if let Ok(entries) = std::fs::read_dir(parent) {
-                                for entry in entries.flatten() {
-                                    let name = entry.file_name().to_string_lossy().to_string();
-                                    if name.starts_with("libllama") || name.starts_with("libggml") {
-                                        let _ = std::fs::remove_file(entry.path());
-                                    }
-                                }
-                            }
-                        }
-                        let new_path =
-                            crate::backend_setup::ensure_llama_server(config.auto_install_deps)
-                                .await?;
-                        new_path.to_string_lossy().to_string()
-                    } else {
+                // External/system install (e.g. /usr/bin/llama-server whose libs live
+                // in /usr/lib, or a local build): verify it can actually resolve its
+                // shared libs instead of assuming libllama* sits next to the binary.
+                let outcome =
+                    crate::backend_setup::verify_llama_server_binary(std::path::Path::new(&path))
+                        .await;
+                if matches!(
+                    outcome,
+                    crate::backend_setup::VerifyOutcome::MissingBundledLib { .. }
+                ) {
+                    info!(
+                        "External llama-server at {} is missing bundled shared libs; \
+                         falling back to managed Athenas install...",
                         path
-                    }
+                    );
+                    let new_path =
+                        crate::backend_setup::ensure_llama_server(config.auto_install_deps).await?;
+                    new_path.to_string_lossy().to_string()
                 } else {
                     path
                 }
@@ -332,20 +278,9 @@ impl LlamaCppBackend {
 
         let mut cmd = tokio::process::Command::new(&server_bin);
 
-        // Set LD_LIBRARY_PATH (Unix) to the directory containing llama-server
-        // so it can find shared libraries (libllama-server-impl.so, etc.)
-        // On Windows, DLLs are found via the executable's directory automatically.
-        #[cfg(unix)]
-        if let Some(parent) = std::path::Path::new(&server_bin).parent() {
-            let lib_path = parent.to_string_lossy().to_string();
-            let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-            let new_ld_path = if existing.is_empty() {
-                lib_path
-            } else {
-                format!("{}:{}", lib_path, existing)
-            };
-            cmd.env("LD_LIBRARY_PATH", new_ld_path);
-        }
+        // Configure LD_LIBRARY_PATH / DYLD_LIBRARY_PATH (Unix) to the directory
+        // containing llama-server so it finds bundled shared libraries.
+        crate::backend_setup::apply_library_path_env(&mut cmd, std::path::Path::new(&server_bin));
 
         // === GPU runtime and device selection ===
         // Set environment variables based on the chosen GPU runtime and
@@ -503,17 +438,10 @@ impl LlamaCppBackend {
         // Probe --help once to pick the right syntax.
         let mut help_cmd = tokio::process::Command::new(&server_bin);
         help_cmd.arg("--help");
-        #[cfg(unix)]
-        if let Some(parent) = std::path::Path::new(&server_bin).parent() {
-            let lib_path = parent.to_string_lossy().to_string();
-            let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-            let new_ld_path = if existing.is_empty() {
-                lib_path
-            } else {
-                format!("{}:{}", lib_path, existing)
-            };
-            help_cmd.env("LD_LIBRARY_PATH", new_ld_path);
-        }
+        crate::backend_setup::apply_library_path_env(
+            &mut help_cmd,
+            std::path::Path::new(&server_bin),
+        );
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -849,11 +777,18 @@ impl LlamaCppBackend {
                                      config.toml to let Athenas install it automatically.",
                                 );
                             }
-                            msg.push_str(
-                                "\n\nHint: exit code 127 usually means the binary has missing \
-                                 shared libraries. Try running 'ldd <path>' to check.\n\
-                                 On Ubuntu/Debian: apt install -y libgomp1",
-                            );
+                            let ldd_hint = std::path::Path::new(&server_bin)
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .map(|dir| {
+                                    format!("LD_LIBRARY_PATH={} ldd {}", dir.display(), server_bin)
+                                })
+                                .unwrap_or_else(|| format!("ldd {}", server_bin));
+                            msg.push_str(&format!(
+                                "\n\nHint: exit code 127 usually means a missing shared library. \
+                                 Check with: {}",
+                                ldd_hint
+                            ));
                         }
                         return Err(AthenasError::Backend(msg));
                     }

@@ -65,12 +65,14 @@ async fn platform_asset_name(auto_install_deps: bool) -> Option<String> {
                     }
                     warn!(
                         "Failed to auto-install Vulkan libraries. \
-                         Please install manually: apt install -y libvulkan1 mesa-vulkan-drivers"
+                         Install manually — Ubuntu/Debian: apt install -y libvulkan1 mesa-vulkan-drivers | \
+                         Arch: pacman -S vulkan-icd-loader | Fedora: dnf install -y vulkan-loader"
                     );
                 } else {
                     warn!(
                         "GPU detected but Vulkan libraries not found. \
-                         Install manually: apt install -y libvulkan1 mesa-vulkan-drivers \
+                         Install manually — Ubuntu/Debian: apt install -y libvulkan1 mesa-vulkan-drivers | \
+                         Arch: pacman -S vulkan-icd-loader | Fedora: dnf install -y vulkan-loader \
                          (or set inference.auto_install_deps = true in config.toml)"
                     );
                 }
@@ -86,8 +88,8 @@ async fn platform_asset_name(auto_install_deps: bool) -> Option<String> {
                 warn!(
                     "AMD APU detected with rocm-smi, but ROCm compute is not supported \
                      on integrated GPUs. Falling back to CPU. \
-                     Install Vulkan libraries for GPU acceleration: \
-                     apt install -y libvulkan1 mesa-vulkan-drivers"
+                     Install Vulkan libraries for GPU acceleration \
+                     (Ubuntu/Debian: libvulkan1 mesa-vulkan-drivers | Arch: vulkan-icd-loader)."
                 );
             }
             // No Vulkan, no ROCm — try CUDA (custom build)
@@ -505,6 +507,8 @@ fn detect_vulkan_support() -> bool {
             "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
             "/usr/lib/libvulkan.so",
             "/usr/lib/libvulkan.so.1",
+            "/usr/lib64/libvulkan.so",
+            "/usr/lib64/libvulkan.so.1",
             "/usr/local/lib/libvulkan.so",
             "/lib/x86_64-linux-gnu/libvulkan.so.1",
             "/lib/libvulkan.so.1",
@@ -707,22 +711,420 @@ async fn download_file(url: &str) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 
-/// Extract all files from a tar.gz archive into bin_dir.
-/// Returns the path to llama-server.
-fn extract_tar_gz(data: &[u8], bin_dir: &std::path::Path) -> Result<PathBuf> {
+/// Configure the dynamic linker search path on Unix so a subprocess finds
+/// bundled shared libraries sitting alongside its executable.
+///
+/// - Linux / BSD: prepends the executable's directory to `LD_LIBRARY_PATH`
+/// - macOS: prepends the executable's directory to `DYLD_LIBRARY_PATH`
+/// - Windows: no-op (DLLs are resolved from the executable directory)
+pub(crate) fn apply_library_path_env(
+    cmd: &mut tokio::process::Command,
+    bin_path: &std::path::Path,
+) {
+    #[cfg(unix)]
+    {
+        let Some(parent) = bin_path.parent() else {
+            return;
+        };
+        if parent.as_os_str().is_empty() {
+            return;
+        }
+        let lib_dir = parent.to_string_lossy();
+        #[cfg(target_os = "macos")]
+        let var = "DYLD_LIBRARY_PATH";
+        #[cfg(not(target_os = "macos"))]
+        let var = "LD_LIBRARY_PATH";
+
+        let existing = std::env::var(var).unwrap_or_default();
+        let new_val = if existing.is_empty() {
+            lib_dir.into_owned()
+        } else {
+            format!("{}:{}", lib_dir, existing)
+        };
+        cmd.env(var, new_val);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (cmd, bin_path);
+    }
+}
+
+/// Validate a plain file name (no directory separators, not `.` or `..`).
+#[cfg(unix)]
+fn is_safe_basename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+/// Parse a dot-separated numeric version string (`"1.1.0"`) into components.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn parse_version_tuple(ver: &str) -> Option<Vec<u64>> {
+    if ver.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in ver.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u64>().ok()?);
+    }
+    Some(parts)
+}
+
+/// Derive SONAME and unversioned `.so` symlink aliases from a versioned Linux
+/// shared library file name (e.g. `libllama.so.1.1.0` -> `libllama.so.1`,
+/// `libllama.so`).
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn derive_so_aliases(filename: &str) -> Option<(Vec<u64>, Vec<String>)> {
+    let (prefix, ver) = filename.split_once(".so.")?;
+    if prefix.is_empty() {
+        return None;
+    }
+    let parts = parse_version_tuple(ver)?;
+    let mut aliases = Vec::new();
+    if parts.len() >= 2 {
+        aliases.push(format!("{}.so.{}", prefix, parts[0]));
+    }
+    aliases.push(format!("{}.so", prefix));
+    Some((parts, aliases))
+}
+
+/// Derive versioned `.dylib` symlink aliases on macOS
+/// (e.g. `libllama.1.1.0.dylib` -> `libllama.1.dylib`, `libllama.dylib`).
+#[cfg(any(test, target_os = "macos"))]
+fn derive_dylib_aliases(filename: &str) -> Option<(Vec<u64>, Vec<String>)> {
+    let stem = filename.strip_suffix(".dylib")?;
+    let mut tokens: Vec<&str> = stem.split('.').collect();
+    let mut ver_rev = Vec::new();
+    while tokens.len() > 1 {
+        let last = *tokens.last()?;
+        if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+            ver_rev.push(last.parse::<u64>().ok()?);
+            tokens.pop();
+        } else {
+            break;
+        }
+    }
+    if ver_rev.is_empty() {
+        return None;
+    }
+    ver_rev.reverse();
+    let prefix = tokens.join(".");
+    let mut aliases = Vec::new();
+    if ver_rev.len() >= 2 {
+        aliases.push(format!("{}.{}.dylib", prefix, ver_rev[0]));
+    }
+    aliases.push(format!("{}.dylib", prefix));
+    Some((ver_rev, aliases))
+}
+
+/// Read the ELF `DT_SONAME` string directly from an ELF32/ELF64 shared object
+/// without relying on external tools like `readelf`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_elf_soname(path: &std::path::Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const PT_LOAD: u32 = 1;
+    const PT_DYNAMIC: u32 = 2;
+    const DT_NULL: u64 = 0;
+    const DT_STRTAB: u64 = 5;
+    const DT_STRSZ: u64 = 10;
+    const DT_SONAME: u64 = 14;
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut ehdr = [0u8; 64];
+    file.read_exact(&mut ehdr).ok()?;
+    if &ehdr[0..4] != b"\x7fELF" {
+        return None;
+    }
+    let is_64 = match ehdr[4] {
+        1 => false,
+        2 => true,
+        _ => return None,
+    };
+    let is_le = match ehdr[5] {
+        1 => true,
+        2 => false,
+        _ => return None,
+    };
+
+    let u16_at = |buf: &[u8], off: usize| -> Option<u16> {
+        let bytes: [u8; 2] = buf.get(off..off + 2)?.try_into().ok()?;
+        Some(if is_le {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    };
+    let u32_at = |buf: &[u8], off: usize| -> Option<u32> {
+        let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+        Some(if is_le {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+    let u64_at = |buf: &[u8], off: usize| -> Option<u64> {
+        let bytes: [u8; 8] = buf.get(off..off + 8)?.try_into().ok()?;
+        Some(if is_le {
+            u64::from_le_bytes(bytes)
+        } else {
+            u64::from_be_bytes(bytes)
+        })
+    };
+
+    let (phoff, phentsize, phnum) = if is_64 {
+        (
+            u64_at(&ehdr, 32)?,
+            u16_at(&ehdr, 54)? as usize,
+            u16_at(&ehdr, 56)? as usize,
+        )
+    } else {
+        (
+            u32_at(&ehdr, 28)? as u64,
+            u16_at(&ehdr, 42)? as usize,
+            u16_at(&ehdr, 44)? as usize,
+        )
+    };
+    let min_phent = if is_64 { 56 } else { 32 };
+    if phentsize < min_phent || phnum == 0 || phnum > 1024 {
+        return None;
+    }
+
+    let ph_table_size = phentsize.checked_mul(phnum)?;
+    let mut ph_buf = vec![0u8; ph_table_size];
+    file.seek(SeekFrom::Start(phoff)).ok()?;
+    file.read_exact(&mut ph_buf).ok()?;
+
+    // Collect PT_LOAD segments (for vaddr -> file offset) and PT_DYNAMIC.
+    let mut loads: Vec<(u64, u64, u64)> = Vec::new();
+    let mut dyn_seg: Option<(u64, u64)> = None;
+    for i in 0..phnum {
+        let entry = &ph_buf[i * phentsize..(i + 1) * phentsize];
+        let p_type = u32_at(entry, 0)?;
+        let (p_offset, p_vaddr, p_filesz) = if is_64 {
+            (u64_at(entry, 8)?, u64_at(entry, 16)?, u64_at(entry, 32)?)
+        } else {
+            (
+                u32_at(entry, 4)? as u64,
+                u32_at(entry, 8)? as u64,
+                u32_at(entry, 16)? as u64,
+            )
+        };
+        if p_type == PT_LOAD {
+            loads.push((p_vaddr, p_offset, p_filesz));
+        } else if p_type == PT_DYNAMIC {
+            dyn_seg = Some((p_offset, p_filesz));
+        }
+    }
+
+    let (dyn_off, dyn_sz) = dyn_seg?;
+    if dyn_sz == 0 || dyn_sz > 1024 * 1024 {
+        return None;
+    }
+    let mut dyn_buf = vec![0u8; dyn_sz as usize];
+    file.seek(SeekFrom::Start(dyn_off)).ok()?;
+    file.read_exact(&mut dyn_buf).ok()?;
+
+    let dyn_entry_sz = if is_64 { 16 } else { 8 };
+    let mut strtab_vaddr: Option<u64> = None;
+    let mut strsz: Option<u64> = None;
+    let mut soname_off: Option<u64> = None;
+
+    for chunk in dyn_buf.chunks_exact(dyn_entry_sz) {
+        let (tag, val) = if is_64 {
+            (u64_at(chunk, 0)?, u64_at(chunk, 8)?)
+        } else {
+            (u32_at(chunk, 0)? as u64, u32_at(chunk, 4)? as u64)
+        };
+        if tag == DT_NULL {
+            break;
+        }
+        match tag {
+            DT_STRTAB => strtab_vaddr = Some(val),
+            DT_STRSZ => strsz = Some(val),
+            DT_SONAME => soname_off = Some(val),
+            _ => {}
+        }
+    }
+
+    let strtab_vaddr = strtab_vaddr?;
+    let soname_off = soname_off?;
+    if let Some(sz) = strsz {
+        if soname_off >= sz {
+            return None;
+        }
+    }
+
+    // Translate virtual address of DT_STRTAB to file offset via PT_LOAD.
+    let strtab_file_off = loads.iter().find_map(|&(vaddr, offset, filesz)| {
+        if strtab_vaddr >= vaddr && strtab_vaddr < vaddr.saturating_add(filesz) {
+            Some(offset.saturating_add(strtab_vaddr - vaddr))
+        } else {
+            None
+        }
+    })?;
+
+    let read_pos = strtab_file_off.checked_add(soname_off)?;
+    file.seek(SeekFrom::Start(read_pos)).ok()?;
+    let mut buf = [0u8; 256];
+    let n = file.read(&mut buf).ok()?;
+    let nul_pos = buf[..n].iter().position(|&b| b == 0)?;
+    let soname = std::str::from_utf8(&buf[..nul_pos]).ok()?.to_string();
+    if is_safe_basename(&soname) {
+        Some(soname)
+    } else {
+        None
+    }
+}
+
+/// Ensure SONAME and unversioned symlinks exist for versioned shared libraries
+/// inside `bin_dir` (e.g. `libllama.so.1 -> libllama.so.1.1.0`).
+///
+/// Repairs both fresh extractions (if an upstream tarball omits symlinks) and
+/// existing installations left incomplete by older Athenas releases.
+/// Never overwrites regular files; only creates missing symlinks or updates
+/// broken/outdated symlinks. Returns the number of symlinks created/repaired.
+pub(crate) fn ensure_soname_symlinks(bin_dir: &std::path::Path) -> usize {
+    #[cfg(not(unix))]
+    {
+        let _ = bin_dir;
+        0
+    }
+    #[cfg(unix)]
+    {
+        use std::collections::HashMap;
+
+        let Ok(entries) = std::fs::read_dir(bin_dir) else {
+            return 0;
+        };
+
+        // Map desired symlink name -> (version_tuple, target_filename).
+        // When multiple versions of a library coexist, prefer the highest version.
+        let mut desired: HashMap<String, (Vec<u64>, String)> = HashMap::new();
+
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            if !is_safe_basename(&file_name) {
+                continue;
+            }
+
+            let mut version_hint: Vec<u64> = Vec::new();
+            let mut aliases: Vec<String> = Vec::new();
+
+            #[cfg(target_os = "macos")]
+            {
+                if let Some((ver, derived)) = derive_dylib_aliases(&file_name) {
+                    version_hint = ver;
+                    aliases.extend(derived);
+                }
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                if let Some((ver, derived)) = derive_so_aliases(&file_name) {
+                    version_hint = ver;
+                    aliases.extend(derived);
+                }
+                if file_name.contains(".so") {
+                    if let Some(soname) = read_elf_soname(&entry.path()) {
+                        if soname != file_name && !aliases.contains(&soname) {
+                            aliases.push(soname);
+                        }
+                    }
+                }
+            }
+
+            for alias in aliases {
+                if alias == file_name || !is_safe_basename(&alias) {
+                    continue;
+                }
+                let replace = match desired.get(&alias) {
+                    None => true,
+                    Some((cur_ver, cur_target)) => {
+                        (&version_hint, &file_name) > (cur_ver, cur_target)
+                    }
+                };
+                if replace {
+                    desired.insert(alias, (version_hint.clone(), file_name.clone()));
+                }
+            }
+        }
+
+        let mut repaired = 0usize;
+        for (alias, (_ver, target)) in desired {
+            let link_path = bin_dir.join(&alias);
+            match std::fs::symlink_metadata(&link_path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target_path = bin_dir.join(&target);
+                    let already_valid = std::fs::canonicalize(&link_path)
+                        .ok()
+                        .zip(std::fs::canonicalize(&target_path).ok())
+                        .map(|(a, b)| a == b)
+                        .unwrap_or(false);
+                    if already_valid {
+                        continue;
+                    }
+                    let _ = std::fs::remove_file(&link_path);
+                }
+                Ok(_) => {
+                    // Never clobber an existing regular file.
+                    continue;
+                }
+                Err(_) => {}
+            }
+
+            if let Err(e) = std::os::unix::fs::symlink(&target, &link_path) {
+                warn!(
+                    "Failed to create SONAME symlink {} -> {}: {}",
+                    alias, target, e
+                );
+            } else {
+                repaired += 1;
+            }
+        }
+
+        if repaired > 0 {
+            info!(
+                "Created/repaired {} shared library SONAME symlink(s) in {}",
+                repaired,
+                bin_dir.display()
+            );
+        }
+        repaired
+    }
+}
+
+/// Extract a tar.gz archive flat into `bin_dir`, preserving symlinks/hardlinks
+/// safely inside `bin_dir` and ensuring SONAME symlinks exist.
+/// Returns the path to `expected_binary`.
+fn extract_tar_gz_binary(
+    data: &[u8],
+    bin_dir: &std::path::Path,
+    expected_binary: &str,
+) -> Result<PathBuf> {
     use flate2::read::GzDecoder;
     use tar::Archive;
 
     let decoder = GzDecoder::new(data);
     let mut archive = Archive::new(decoder);
 
-    let server_name = if std::env::consts::OS == "windows" {
-        "llama-server.exe"
-    } else {
-        "llama-server"
-    };
-
-    let mut server_path = None;
+    let mut binary_path = None;
+    #[cfg(unix)]
+    let mut pending_symlinks: Vec<(String, String)> = Vec::new();
+    #[cfg(unix)]
+    let mut pending_hardlinks: Vec<(String, String)> = Vec::new();
 
     for entry in archive
         .entries()
@@ -731,9 +1133,7 @@ fn extract_tar_gz(data: &[u8], bin_dir: &std::path::Path) -> Result<PathBuf> {
         let mut entry =
             entry.map_err(|e| AthenasError::Backend(format!("Failed to read tar entry: {}", e)))?;
 
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
+        let entry_type = entry.header().entry_type();
 
         let file_name = entry
             .path()
@@ -747,25 +1147,119 @@ fn extract_tar_gz(data: &[u8], bin_dir: &std::path::Path) -> Result<PathBuf> {
             continue;
         }
 
-        // Extract all files flat into bin_dir (flatten directory structure)
-        let dest = bin_dir.join(&file_name);
+        if entry_type.is_file() {
+            let dest = bin_dir.join(&file_name);
 
-        // Preserve permissions (makes executables executable)
-        #[cfg(unix)]
-        {
-            entry.set_preserve_permissions(true);
-        }
+            // Remove any pre-existing file or stale symlink before unpacking so
+            // tar::Entry::unpack never fails with EEXIST or writes through a symlink.
+            if dest.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&dest);
+            }
 
-        entry.unpack(&dest).map_err(|e| {
-            AthenasError::Backend(format!("Failed to extract {}: {}", file_name, e))
-        })?;
+            #[cfg(unix)]
+            {
+                entry.set_preserve_permissions(true);
+            }
 
-        if file_name == server_name {
-            server_path = Some(dest);
+            entry.unpack(&dest).map_err(|e| {
+                AthenasError::Backend(format!("Failed to extract {}: {}", file_name, e))
+            })?;
+
+            if file_name == expected_binary {
+                binary_path = Some(dest);
+            }
+        } else if entry_type.is_symlink() || entry_type.is_hard_link() {
+            #[cfg(unix)]
+            {
+                if let Ok(Some(link_target)) = entry.link_name() {
+                    let target_name = link_target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if is_safe_basename(&file_name)
+                        && is_safe_basename(&target_name)
+                        && file_name != target_name
+                    {
+                        if entry_type.is_symlink() {
+                            pending_symlinks.push((file_name, target_name));
+                        } else {
+                            pending_hardlinks.push((file_name, target_name));
+                        }
+                    }
+                }
+            }
         }
     }
 
-    server_path.ok_or_else(|| AthenasError::Backend("llama-server not found in archive".into()))
+    #[cfg(unix)]
+    {
+        let symlink_names: std::collections::HashSet<&str> = pending_symlinks
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+
+        for (link_name, target_name) in &pending_symlinks {
+            let target_path = bin_dir.join(target_name);
+            // Allow chained symlinks (e.g. libllama.so -> libllama.so.1 -> libllama.so.1.1.0).
+            if target_path.symlink_metadata().is_err()
+                && !symlink_names.contains(target_name.as_str())
+            {
+                continue;
+            }
+            let link_path = bin_dir.join(link_name);
+            if link_path.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&link_path);
+            }
+            if let Err(e) = std::os::unix::fs::symlink(target_name, &link_path) {
+                warn!(
+                    "Failed to preserve archive symlink {} -> {}: {}",
+                    link_name, target_name, e
+                );
+            } else if link_name == expected_binary && binary_path.is_none() {
+                binary_path = Some(link_path);
+            }
+        }
+
+        for (link_name, target_name) in &pending_hardlinks {
+            let target_path = bin_dir.join(target_name);
+            if !target_path.exists() {
+                continue;
+            }
+            let link_path = bin_dir.join(link_name);
+            if link_path.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&link_path);
+            }
+            let linked = std::fs::hard_link(&target_path, &link_path)
+                .or_else(|_| std::os::unix::fs::symlink(target_name, &link_path));
+            if let Err(e) = linked {
+                warn!(
+                    "Failed to preserve archive hardlink {} -> {}: {}",
+                    link_name, target_name, e
+                );
+            } else if link_name == expected_binary && binary_path.is_none() {
+                binary_path = Some(link_path);
+            }
+        }
+    }
+
+    // Belt-and-suspenders: guarantee SONAME symlinks exist even if the archive
+    // omitted them.
+    ensure_soname_symlinks(bin_dir);
+
+    binary_path
+        .ok_or_else(|| AthenasError::Backend(format!("{} not found in archive", expected_binary)))
+}
+
+/// Extract all files from a tar.gz archive into bin_dir.
+/// Returns the path to llama-server.
+fn extract_tar_gz(data: &[u8], bin_dir: &std::path::Path) -> Result<PathBuf> {
+    let server_name = if std::env::consts::OS == "windows" {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    extract_tar_gz_binary(data, bin_dir, server_name)
 }
 
 /// Extract all files from a zip archive into bin_dir.
@@ -814,6 +1308,300 @@ fn extract_zip(data: &[u8], bin_dir: &std::path::Path) -> Result<PathBuf> {
     server_path.ok_or_else(|| AthenasError::Backend("llama-server.exe not found in zip".into()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MissingSystemLib {
+    LibGomp,
+    LibVulkan,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VerifyOutcome {
+    Ok(String),
+    MissingBundledLib {
+        stderr: String,
+        code: Option<i32>,
+    },
+    MissingSystemLib {
+        lib: MissingSystemLib,
+        stderr: String,
+        code: Option<i32>,
+    },
+    CorruptBinary {
+        stderr: String,
+        code: Option<i32>,
+    },
+    OtherFailure {
+        stdout: String,
+        stderr: String,
+        code: Option<i32>,
+    },
+}
+
+/// Classify a failed `llama-server --version` invocation so recovery only
+/// re-downloads when the managed installation itself is incomplete/corrupt,
+/// never when an OS-level dependency is missing.
+fn classify_verify_failure(stdout: &str, stderr: &str, code: Option<i32>) -> VerifyOutcome {
+    let lower = stderr.to_ascii_lowercase();
+    let is_loader_err = lower.contains("cannot open shared object file")
+        || lower.contains("error while loading shared libraries")
+        || lower.contains("library not loaded")
+        || lower.contains("image not found");
+
+    if is_loader_err
+        && (lower.contains("libllama") || lower.contains("libggml") || lower.contains("libmtmd"))
+    {
+        return VerifyOutcome::MissingBundledLib {
+            stderr: stderr.to_string(),
+            code,
+        };
+    }
+    if lower.contains("libgomp.so") || lower.contains("libgomp") {
+        return VerifyOutcome::MissingSystemLib {
+            lib: MissingSystemLib::LibGomp,
+            stderr: stderr.to_string(),
+            code,
+        };
+    }
+    if lower.contains("libvulkan.so") || lower.contains("libvulkan") {
+        return VerifyOutcome::MissingSystemLib {
+            lib: MissingSystemLib::LibVulkan,
+            stderr: stderr.to_string(),
+            code,
+        };
+    }
+    if lower.contains("exec format error") || lower.contains("syntax error") {
+        return VerifyOutcome::CorruptBinary {
+            stderr: stderr.to_string(),
+            code,
+        };
+    }
+    VerifyOutcome::OtherFailure {
+        stdout: stdout.to_string(),
+        stderr: stderr.to_string(),
+        code,
+    }
+}
+
+/// Run `llama-server --version` with the library search path configured and
+/// classify the outcome.
+pub(crate) async fn verify_llama_server_binary(server_path: &std::path::Path) -> VerifyOutcome {
+    let mut cmd = tokio::process::Command::new(server_path);
+    cmd.arg("--version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    apply_library_path_env(&mut cmd, server_path);
+
+    match cmd.output().await {
+        Ok(output) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let line = stdout
+                .lines()
+                .next()
+                .or_else(|| stderr.lines().next())
+                .unwrap_or("ok")
+                .to_string();
+            VerifyOutcome::Ok(line)
+        }
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            classify_verify_failure(&stdout, &stderr, output.status.code())
+        }
+        Err(e) => {
+            // ENOEXEC (8 on Unix) or empty/truncated binary → CorruptBinary.
+            if e.raw_os_error() == Some(8) {
+                VerifyOutcome::CorruptBinary {
+                    stderr: e.to_string(),
+                    code: None,
+                }
+            } else {
+                VerifyOutcome::OtherFailure {
+                    stdout: String::new(),
+                    stderr: format!("Cannot execute {}: {}", server_path.display(), e),
+                    code: None,
+                }
+            }
+        }
+    }
+}
+
+/// Infer whether an existing managed `bin_dir` without a `.llama-server-variant`
+/// marker already contains the desired backend variant (for example, an install
+/// extracted by an earlier Athenas version whose verification failed before the
+/// marker was written).
+fn inferred_variant_matches(bin_dir: &std::path::Path, desired_asset: &str) -> bool {
+    let desired = desired_asset.to_ascii_lowercase();
+    let has_entry_starting_with = |prefix: &str| {
+        std::fs::read_dir(bin_dir)
+            .map(|entries| {
+                entries.flatten().any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .starts_with(prefix)
+                })
+            })
+            .unwrap_or(false)
+    };
+
+    if desired.contains("vulkan") {
+        return has_entry_starting_with("libggml-vulkan") || has_entry_starting_with("ggml-vulkan");
+    }
+    if desired.contains("cuda") {
+        return has_entry_starting_with("libggml-cuda") || has_entry_starting_with("ggml-cuda");
+    }
+    if desired.contains("rocm") {
+        return has_entry_starting_with("libggml-hip") || has_entry_starting_with("ggml-hip");
+    }
+    if desired.contains("macos") {
+        return has_entry_starting_with("libllama");
+    }
+    // CPU variant: any install with libllama/ggml-cpu matches.
+    has_entry_starting_with("libllama") || has_entry_starting_with("llama.dll")
+}
+
+/// Format a clear, distro-aware error message for a failed verification.
+fn format_verify_error(
+    server_path: &std::path::Path,
+    outcome: &VerifyOutcome,
+    auto_install_deps: bool,
+) -> AthenasError {
+    let ldd_hint = server_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|dir| {
+            format!(
+                "LD_LIBRARY_PATH={} ldd {}",
+                dir.display(),
+                server_path.display()
+            )
+        })
+        .unwrap_or_else(|| format!("ldd {}", server_path.display()));
+
+    match outcome {
+        VerifyOutcome::MissingSystemLib {
+            lib: MissingSystemLib::LibGomp,
+            stderr,
+            code,
+        } => AthenasError::Backend(format!(
+            "llama-server failed to start (exit code: {:?}): libgomp.so.1 is missing.\n\
+             stderr: {}\n\
+             Install it manually:\n\
+               Ubuntu/Debian: apt install -y libgomp1\n\
+               Arch Linux:    pacman -S gcc-libs\n\
+               Fedora/RHEL:   dnf install -y libgomp{}",
+            code,
+            stderr.trim(),
+            if auto_install_deps {
+                ""
+            } else {
+                "\nOr set inference.auto_install_deps = true in config.toml."
+            }
+        )),
+        VerifyOutcome::MissingSystemLib {
+            lib: MissingSystemLib::LibVulkan,
+            stderr,
+            code,
+        } => AthenasError::Backend(format!(
+            "llama-server failed to start (exit code: {:?}): Vulkan loader library is missing.\n\
+             stderr: {}\n\
+             Install it manually:\n\
+               Ubuntu/Debian: apt install -y libvulkan1 mesa-vulkan-drivers\n\
+               Arch Linux:    pacman -S vulkan-icd-loader\n\
+               Fedora/RHEL:   dnf install -y vulkan-loader{}",
+            code,
+            stderr.trim(),
+            if auto_install_deps {
+                ""
+            } else {
+                "\nOr set inference.auto_install_deps = true in config.toml."
+            }
+        )),
+        VerifyOutcome::MissingBundledLib { stderr, code } => AthenasError::Backend(format!(
+            "llama-server failed to load bundled shared libraries (exit code: {:?}).\n\
+             stderr: {}\n\
+             Check library links with: {}",
+            code,
+            stderr.trim(),
+            ldd_hint
+        )),
+        VerifyOutcome::CorruptBinary { stderr, code } => AthenasError::Backend(format!(
+            "llama-server binary is unreadable or incompatible with this CPU architecture (exit code: {:?}).\n\
+             stderr: {}",
+            code,
+            stderr.trim()
+        )),
+        VerifyOutcome::OtherFailure {
+            stdout,
+            stderr,
+            code,
+        } => AthenasError::Backend(format!(
+            "llama-server failed to run (exit code: {:?}).\n\
+             stdout: {}\n\
+             stderr: {}\n\
+             Check shared library dependencies with: {}",
+            code,
+            stdout.trim(),
+            stderr.trim(),
+            ldd_hint
+        )),
+        VerifyOutcome::Ok(_) => AthenasError::Backend("Unexpected verification state".into()),
+    }
+}
+
+/// Handle a verification outcome, optionally auto-installing missing OS
+/// dependencies once (when `auto_install_deps` is enabled) and re-verifying.
+async fn resolve_verify_outcome(
+    server_path: &std::path::Path,
+    outcome: VerifyOutcome,
+    auto_install_deps: bool,
+) -> Result<String> {
+    match outcome {
+        VerifyOutcome::Ok(ver) => Ok(ver),
+        VerifyOutcome::MissingSystemLib { lib, .. } if auto_install_deps => {
+            #[cfg(target_os = "linux")]
+            {
+                let installed = match lib {
+                    MissingSystemLib::LibGomp => {
+                        info!(
+                            "libgomp.so.1 missing during verification, attempting auto-install..."
+                        );
+                        crate::llama_cpp::try_install_libgomp().await
+                    }
+                    MissingSystemLib::LibVulkan => {
+                        info!("libvulkan missing during verification, attempting auto-install...");
+                        try_install_vulkan_libs_pub().await
+                    }
+                };
+                if installed {
+                    let retry = verify_llama_server_binary(server_path).await;
+                    if let VerifyOutcome::Ok(ver) = retry {
+                        info!("llama-server verified successfully after dependency install");
+                        return Ok(ver);
+                    }
+                    return Err(format_verify_error(server_path, &retry, auto_install_deps));
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = lib;
+            Err(format_verify_error(
+                server_path,
+                &outcome,
+                auto_install_deps,
+            ))
+        }
+        other => Err(format_verify_error(server_path, &other, auto_install_deps)),
+    }
+}
+
 /// Auto-download and install llama-server to ~/.athenas/bin/
 ///
 /// If `force_variant` is Some, re-downloads with the specified variant
@@ -855,56 +1643,70 @@ async fn ensure_llama_server_with_variant(
             ))
         })?;
 
-    // Check if we need to re-download:
-    // 1. Binary doesn't exist → download
-    // 2. Force re-download requested → download
-    // 3. Binary exists but variant doesn't match desired (CPU vs GPU) → re-download
+    // Check if an existing installation can be used or repaired in place
+    // before touching the network or deleting any files:
+    // 1. Force re-download requested → download (delete only after download succeeds)
+    // 2. Binary doesn't exist → download
+    // 3. Binary exists → repair SONAME symlinks first, verify variant & execution.
+    //    Only re-download if variant differs or a bundled lib / binary is genuinely
+    //    missing/corrupt. Never delete & re-download for missing system libraries.
     let needs_download = if force_redownload == Some(true) {
         info!("Force re-download requested, replacing llama-server...");
-        cleanup_bin_dir(&bin_dir, &server_path);
         true
     } else if !server_path.exists() {
         true
     } else {
-        // Check if the variant matches what we need
+        // Always ensure SONAME symlinks exist first (repairs older/incomplete
+        // extractions in place without any download or deletion).
+        ensure_soname_symlinks(&bin_dir);
+
         let current_variant = std::fs::read_to_string(&variant_marker).unwrap_or_default();
-        let desired_variant = &desired_asset_suffix;
-        if !variant_matches(&current_variant, desired_variant) {
+        let marker_matches = variant_matches(&current_variant, &desired_asset_suffix);
+        let inferred_matches = current_variant.trim().is_empty()
+            && inferred_variant_matches(&bin_dir, &desired_asset_suffix);
+
+        if !marker_matches && !inferred_matches {
             info!(
-                "llama-server variant mismatch: have '{}', need '{}' — re-downloading with GPU support...",
+                "llama-server variant mismatch: have '{}', need '{}' — re-downloading...",
                 current_variant.trim(),
-                desired_variant.trim()
+                desired_asset_suffix.trim()
             );
-            cleanup_bin_dir(&bin_dir, &server_path);
             true
         } else {
-            // Check for shared libs on Linux/macOS
-            let lib_ok = if std::env::consts::OS == "linux" {
-                std::fs::read_dir(&bin_dir)
-                    .map(|entries| {
-                        entries
-                            .filter_map(|e| e.ok())
-                            .any(|e| e.file_name().to_string_lossy().starts_with("libllama"))
-                    })
-                    .unwrap_or(false)
-            } else if std::env::consts::OS == "macos" {
-                std::fs::read_dir(&bin_dir)
-                    .map(|entries| {
-                        entries
-                            .filter_map(|e| e.ok())
-                            .any(|e| e.file_name().to_string_lossy().ends_with(".dylib"))
-                    })
-                    .unwrap_or(false)
-            } else {
-                true
-            };
-
-            if !lib_ok {
-                info!("llama-server exists but shared libs missing, re-downloading...");
-                cleanup_bin_dir(&bin_dir, &server_path);
-                true
-            } else {
-                false
+            // Verify the installed binary actually executes before returning it.
+            match verify_llama_server_binary(&server_path).await {
+                VerifyOutcome::Ok(ver) => {
+                    if !marker_matches {
+                        let _ = std::fs::write(&variant_marker, &desired_asset_suffix);
+                    }
+                    info!("llama-server verified: {}", ver);
+                    false
+                }
+                VerifyOutcome::MissingBundledLib { stderr, .. } => {
+                    warn!(
+                        "llama-server is missing bundled shared libraries even after SONAME repair ({}); re-downloading...",
+                        stderr.trim()
+                    );
+                    true
+                }
+                VerifyOutcome::CorruptBinary { stderr, .. } => {
+                    warn!(
+                        "Existing llama-server binary appears corrupt ({}); re-downloading...",
+                        stderr.trim()
+                    );
+                    true
+                }
+                outcome @ (VerifyOutcome::MissingSystemLib { .. }
+                | VerifyOutcome::OtherFailure { .. }) => {
+                    // System dependency / runtime environment failure — re-downloading
+                    // the same tarball cannot fix this and would cause a delete/download
+                    // loop. Persist the inferred marker if needed and surface the error.
+                    if !marker_matches && inferred_matches {
+                        let _ = std::fs::write(&variant_marker, &desired_asset_suffix);
+                    }
+                    resolve_verify_outcome(&server_path, outcome, auto_install_deps).await?;
+                    false
+                }
             }
         }
     };
@@ -962,12 +1764,16 @@ async fn ensure_llama_server_with_variant(
         LLAMA_CPP_REPO, tag, asset_name
     );
 
+    // Download completely BEFORE removing any existing binaries so a network
+    // error or GitHub outage never wipes a previously installed backend.
     let data = download_file(&download_url).await?;
     info!(
         "Downloaded {} ({} MB), extracting...",
         asset_name,
         data.len() / (1024 * 1024)
     );
+
+    cleanup_bin_dir(&bin_dir, &server_path);
 
     let is_zip = resolved_suffix.ends_with(".zip");
     let extracted_path = if is_zip {
@@ -990,174 +1796,20 @@ async fn ensure_llama_server_with_variant(
 
     // Verify the binary actually works
     info!("Verifying llama-server binary...");
-    let mut verify_cmd = tokio::process::Command::new(&extracted_path);
-    verify_cmd
-        .arg("--version")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    let outcome = verify_llama_server_binary(&extracted_path).await;
 
-    // On Windows, prevent a console window from popping up during verification
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        verify_cmd.creation_flags(CREATE_NO_WINDOW);
+    // Persist the variant marker whenever the extracted installation itself is
+    // intact (including when verification only failed due to a missing OS
+    // library), so subsequent launches don't wipe and re-download the archive.
+    if !matches!(
+        outcome,
+        VerifyOutcome::MissingBundledLib { .. } | VerifyOutcome::CorruptBinary { .. }
+    ) {
+        let _ = std::fs::write(&variant_marker, &desired_asset_suffix);
     }
 
-    // Set LD_LIBRARY_PATH (Unix) so it finds shared libs in the same dir.
-    // On Windows, DLLs are found via the executable's directory automatically.
-    #[cfg(unix)]
-    if let Some(parent) = extracted_path.parent() {
-        let lib_path = parent.to_string_lossy().to_string();
-        let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-        let new_ld_path = if existing.is_empty() {
-            lib_path
-        } else {
-            format!("{}:{}", lib_path, existing)
-        };
-        verify_cmd.env("LD_LIBRARY_PATH", new_ld_path);
-    }
-
-    let verify = verify_cmd.output().await;
-
-    match verify {
-        Ok(output) if output.status.success() => {
-            let version = String::from_utf8_lossy(&output.stdout);
-            info!(
-                "llama-server verified: {}",
-                version.lines().next().unwrap_or("ok")
-            );
-        }
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-
-            // On Linux, if libgomp.so.1 is missing, try to auto-install it
-            // (only with inference.auto_install_deps = true)
-            #[cfg(target_os = "linux")]
-            {
-                if stderr.contains("libgomp.so.1") && auto_install_deps {
-                    info!("libgomp.so.1 missing during verification, attempting auto-install...");
-                    if crate::llama_cpp::try_install_libgomp().await {
-                        info!("libgomp1 installed, re-verifying llama-server...");
-                        let reverify = verify_cmd.output().await;
-                        if let Ok(rv) = reverify {
-                            if rv.status.success() {
-                                info!("llama-server verified successfully after libgomp install");
-                                // Success — continue to variant marker
-                            } else {
-                                let rv_stderr = String::from_utf8_lossy(&rv.stderr);
-                                return Err(AthenasError::Backend(format!(
-                                    "llama-server still fails after libgomp install (exit code: {:?}).\n\
-                                     stderr: {}\n\
-                                     Try: ldd {}",
-                                    rv.status.code(),
-                                    rv_stderr,
-                                    extracted_path.display()
-                                )));
-                            }
-                        } else {
-                            return Err(AthenasError::Backend(
-                                "Cannot re-execute llama-server after libgomp install".into(),
-                            ));
-                        }
-                    } else {
-                        return Err(AthenasError::Backend(format!(
-                            "Downloaded llama-server failed to run (exit code: {:?}).\n\
-                             stdout: {}\n\
-                             stderr: {}\n\
-                             This usually means missing shared libraries.\n\
-                             Try: ldd {}\n\
-                             On Ubuntu/Debian: apt install -y libgomp1",
-                            output.status.code(),
-                            stdout,
-                            stderr,
-                            extracted_path.display()
-                        )));
-                    }
-                } else if stderr.contains("libvulkan") && auto_install_deps {
-                    info!("libvulkan missing during verification, attempting auto-install...");
-                    if try_install_vulkan_libs_pub().await {
-                        info!("Vulkan libraries installed, re-verifying llama-server...");
-                        let reverify = verify_cmd.output().await;
-                        if let Ok(rv) = reverify {
-                            if rv.status.success() {
-                                info!("llama-server verified successfully after Vulkan install");
-                                // Success — continue to variant marker
-                            } else {
-                                let rv_stderr = String::from_utf8_lossy(&rv.stderr);
-                                return Err(AthenasError::Backend(format!(
-                                    "llama-server still fails after Vulkan install (exit code: {:?}).\n\
-                                     stderr: {}\n\
-                                     Try: ldd {}",
-                                    rv.status.code(),
-                                    rv_stderr,
-                                    extracted_path.display()
-                                )));
-                            }
-                        } else {
-                            return Err(AthenasError::Backend(
-                                "Cannot re-execute llama-server after Vulkan install".into(),
-                            ));
-                        }
-                    } else {
-                        return Err(AthenasError::Backend(format!(
-                            "Downloaded llama-server failed to run (exit code: {:?}).\n\
-                             stdout: {}\n\
-                             stderr: {}\n\
-                             Vulkan libraries are missing and could not be auto-installed.\n\
-                             Try: ldd {}\n\
-                             On Ubuntu/Debian: apt install -y libvulkan1 mesa-vulkan-drivers",
-                            output.status.code(),
-                            stdout,
-                            stderr,
-                            extracted_path.display()
-                        )));
-                    }
-                } else {
-                    return Err(AthenasError::Backend(format!(
-                        "Downloaded llama-server failed to run (exit code: {:?}).\n\
-                         stdout: {}\n\
-                         stderr: {}\n\
-                         This usually means missing shared libraries.\n\
-                         Try: ldd {}\n\
-                         On Ubuntu/Debian: apt install -y libgomp1",
-                        output.status.code(),
-                        stdout,
-                        stderr,
-                        extracted_path.display()
-                    )));
-                }
-            }
-
-            #[cfg(not(target_os = "linux"))]
-            {
-                return Err(AthenasError::Backend(format!(
-                    "Downloaded llama-server failed to run (exit code: {:?}).\n\
-                     stdout: {}\n\
-                     stderr: {}",
-                    output.status.code(),
-                    stdout,
-                    stderr,
-                )));
-            }
-        }
-        Err(e) => {
-            return Err(AthenasError::Backend(format!(
-                "Cannot execute downloaded llama-server: {}\n\
-                 Path: {}\n\
-                 Try: ldd {} to check for missing libraries",
-                e,
-                extracted_path.display(),
-                extracted_path.display()
-            )));
-        }
-    }
-
-    // Write variant marker so we know which GPU variant was installed
-    // Store the preferred pattern (not only the concrete file) so versioned
-    // ROCm assets and Vulkan fallbacks don't trigger a re-download loop.
-    let _ = std::fs::write(&variant_marker, &desired_asset_suffix);
-
+    let version = resolve_verify_outcome(&extracted_path, outcome, auto_install_deps).await?;
+    info!("llama-server verified: {}", version);
     info!("llama-server installed to {}", extracted_path.display());
     Ok(extracted_path)
 }
@@ -1259,8 +1911,9 @@ pub async fn ensure_whisper_cli() -> Result<PathBuf> {
 
     let cli_path = bin_dir.join(cli_name);
 
-    // Already installed?
+    // Already installed? Ensure shared library symlinks are intact.
     if cli_path.exists() {
+        ensure_soname_symlinks(&bin_dir);
         return Ok(cli_path);
     }
 
@@ -1318,60 +1971,12 @@ pub async fn ensure_whisper_cli() -> Result<PathBuf> {
 
 /// Extract whisper-cli from a tar.gz archive.
 fn extract_tar_gz_whisper(data: &[u8], bin_dir: &std::path::Path) -> Result<PathBuf> {
-    use flate2::read::GzDecoder;
-    use tar::Archive;
-
-    let decoder = GzDecoder::new(data);
-    let mut archive = Archive::new(decoder);
-
     let cli_name = if std::env::consts::OS == "windows" {
         "whisper-cli.exe"
     } else {
         "whisper-cli"
     };
-
-    let mut cli_path = None;
-
-    for entry in archive
-        .entries()
-        .map_err(|e| AthenasError::Backend(format!("Failed to read tar entries: {}", e)))?
-    {
-        let mut entry =
-            entry.map_err(|e| AthenasError::Backend(format!("Failed to read tar entry: {}", e)))?;
-
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-
-        let file_name = entry
-            .path()
-            .map_err(|e| AthenasError::Backend(format!("Failed to get entry path: {}", e)))?
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-
-        if file_name.is_empty() || file_name == "." || file_name == ".." {
-            continue;
-        }
-
-        let dest = bin_dir.join(&file_name);
-
-        #[cfg(unix)]
-        {
-            entry.set_preserve_permissions(true);
-        }
-
-        entry.unpack(&dest).map_err(|e| {
-            AthenasError::Backend(format!("Failed to extract {}: {}", file_name, e))
-        })?;
-
-        if file_name == cli_name {
-            cli_path = Some(dest);
-        }
-    }
-
-    cli_path.ok_or_else(|| AthenasError::Backend("whisper-cli not found in archive".into()))
+    extract_tar_gz_binary(data, bin_dir, cli_name)
 }
 
 /// Extract whisper-cli from a zip archive.
@@ -1418,7 +2023,7 @@ fn extract_zip_whisper(data: &[u8], bin_dir: &std::path::Path) -> Result<PathBuf
 
 #[cfg(test)]
 mod tests {
-    use super::variant_matches;
+    use super::*;
 
     #[test]
     fn variant_matches_exact() {
@@ -1452,5 +2057,263 @@ mod tests {
             "bin-ubuntu-rocm-7.14-x64.tar.gz",
             "bin-ubuntu-rocm-"
         ));
+    }
+
+    #[test]
+    fn derive_so_aliases_versioned_libs() {
+        let (ver, aliases) = derive_so_aliases("libllama-common.so.1.1.0").unwrap();
+        assert_eq!(ver, vec![1, 1, 0]);
+        assert_eq!(aliases, vec!["libllama-common.so.1", "libllama-common.so"]);
+
+        let (ver, aliases) = derive_so_aliases("libggml-base.so.1.1.1").unwrap();
+        assert_eq!(ver, vec![1, 1, 1]);
+        assert_eq!(aliases, vec!["libggml-base.so.1", "libggml-base.so"]);
+
+        let (ver, aliases) = derive_so_aliases("libfoo.so.2").unwrap();
+        assert_eq!(ver, vec![2]);
+        assert_eq!(aliases, vec!["libfoo.so"]);
+
+        assert!(derive_so_aliases("libggml-vulkan.so").is_none());
+        assert!(derive_so_aliases("llama-server").is_none());
+    }
+
+    #[test]
+    fn derive_dylib_aliases_versioned_libs() {
+        let (ver, aliases) = derive_dylib_aliases("libllama.1.1.0.dylib").unwrap();
+        assert_eq!(ver, vec![1, 1, 0]);
+        assert_eq!(aliases, vec!["libllama.1.dylib", "libllama.dylib"]);
+
+        assert!(derive_dylib_aliases("libllama.dylib").is_none());
+    }
+
+    #[test]
+    fn classify_verify_failure_distinguishes_bundled_and_system_libs() {
+        assert!(matches!(
+            classify_verify_failure(
+                "",
+                "llama-server: error while loading shared libraries: libllama-common.so.1: cannot open shared object file: No such file or directory",
+                Some(127)
+            ),
+            VerifyOutcome::MissingBundledLib { code: Some(127), .. }
+        ));
+
+        assert!(matches!(
+            classify_verify_failure(
+                "",
+                "llama-server: error while loading shared libraries: libgomp.so.1: cannot open shared object file: No such file or directory",
+                Some(127)
+            ),
+            VerifyOutcome::MissingSystemLib {
+                lib: MissingSystemLib::LibGomp,
+                code: Some(127),
+                ..
+            }
+        ));
+
+        assert!(matches!(
+            classify_verify_failure(
+                "",
+                "llama-server: error while loading shared libraries: libvulkan.so.1: cannot open shared object file: No such file or directory",
+                Some(127)
+            ),
+            VerifyOutcome::MissingSystemLib {
+                lib: MissingSystemLib::LibVulkan,
+                code: Some(127),
+                ..
+            }
+        ));
+
+        assert!(matches!(
+            classify_verify_failure(
+                "",
+                "llama-server: error while loading shared libraries: libssl.so.3: cannot open shared object file",
+                Some(127)
+            ),
+            VerifyOutcome::OtherFailure { code: Some(127), .. }
+        ));
+    }
+
+    #[test]
+    fn inferred_variant_matches_vulkan_without_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("libggml-vulkan.so"), b"fake").unwrap();
+        assert!(inferred_variant_matches(
+            dir.path(),
+            "bin-ubuntu-vulkan-x64.tar.gz"
+        ));
+        assert!(!inferred_variant_matches(
+            dir.path(),
+            "bin-win-cuda-12.4-x64.zip"
+        ));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn read_elf_soname_parses_minimal_elf64_le() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("libcustom.so.2.3.4");
+
+        // Construct a minimal ELF64 little-endian shared object with:
+        // - 2 program headers (PT_LOAD + PT_DYNAMIC) at offset 64
+        // - PT_DYNAMIC at offset 256 (3 entries: DT_STRTAB, DT_STRSZ, DT_SONAME, DT_NULL)
+        // - dynstr at offset 512 containing "\0libcustom.so.2\0"
+        let mut buf = vec![0u8; 640];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+
+        // Program header 0: PT_LOAD covering [0..640] at vaddr 0x1000
+        let ph0 = 64;
+        buf[ph0..ph0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[ph0 + 8..ph0 + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        buf[ph0 + 16..ph0 + 24].copy_from_slice(&0x1000u64.to_le_bytes()); // p_vaddr
+        buf[ph0 + 32..ph0 + 40].copy_from_slice(&640u64.to_le_bytes()); // p_filesz
+
+        // Program header 1: PT_DYNAMIC at file offset 256, size 64
+        let ph1 = 64 + 56;
+        buf[ph1..ph1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+        buf[ph1 + 8..ph1 + 16].copy_from_slice(&256u64.to_le_bytes()); // p_offset
+        buf[ph1 + 16..ph1 + 24].copy_from_slice(&0x1100u64.to_le_bytes()); // p_vaddr
+        buf[ph1 + 32..ph1 + 40].copy_from_slice(&64u64.to_le_bytes()); // p_filesz
+
+        // PT_DYNAMIC entries at 256:
+        let dyn_off = 256;
+        // DT_STRTAB = 5 -> vaddr 0x1200 (file offset 512)
+        buf[dyn_off..dyn_off + 8].copy_from_slice(&5u64.to_le_bytes());
+        buf[dyn_off + 8..dyn_off + 16].copy_from_slice(&0x1200u64.to_le_bytes());
+        // DT_STRSZ = 10 -> 32
+        buf[dyn_off + 16..dyn_off + 24].copy_from_slice(&10u64.to_le_bytes());
+        buf[dyn_off + 24..dyn_off + 32].copy_from_slice(&32u64.to_le_bytes());
+        // DT_SONAME = 14 -> offset 1 in dynstr
+        buf[dyn_off + 32..dyn_off + 40].copy_from_slice(&14u64.to_le_bytes());
+        buf[dyn_off + 40..dyn_off + 48].copy_from_slice(&1u64.to_le_bytes());
+        // DT_NULL = 0
+
+        // dynstr at 512: "\0libcustom.so.2\0"
+        let soname_bytes = b"\0libcustom.so.2\0";
+        buf[512..512 + soname_bytes.len()].copy_from_slice(soname_bytes);
+
+        std::fs::write(&path, &buf).unwrap();
+        assert_eq!(read_elf_soname(&path).as_deref(), Some("libcustom.so.2"));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn ensure_soname_symlinks_creates_and_repairs_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path();
+
+        for lib in [
+            "libllama-common.so.1.1.0",
+            "libllama.so.1.1.0",
+            "libggml.so.1.1.1",
+            "libggml-base.so.1.1.1",
+            "libmtmd.so.1.1.0",
+        ] {
+            std::fs::write(bin.join(lib), b"fake-so").unwrap();
+        }
+        // Plant a stale dangling symlink to verify repair.
+        std::os::unix::fs::symlink("libllama.so.1.0.0", bin.join("libllama.so.1")).unwrap();
+
+        let repaired = ensure_soname_symlinks(bin);
+        assert!(repaired >= 5, "expected >= 5 symlinks, got {}", repaired);
+
+        assert_eq!(
+            std::fs::read_link(bin.join("libllama-common.so.1")).unwrap(),
+            std::path::Path::new("libllama-common.so.1.1.0")
+        );
+        assert_eq!(
+            std::fs::read_link(bin.join("libllama.so.1")).unwrap(),
+            std::path::Path::new("libllama.so.1.1.0")
+        );
+        assert_eq!(
+            std::fs::read_link(bin.join("libggml.so.1")).unwrap(),
+            std::path::Path::new("libggml.so.1.1.1")
+        );
+        assert_eq!(
+            std::fs::read_link(bin.join("libggml-base.so.1")).unwrap(),
+            std::path::Path::new("libggml-base.so.1.1.1")
+        );
+        assert_eq!(
+            std::fs::read_link(bin.join("libmtmd.so.1")).unwrap(),
+            std::path::Path::new("libmtmd.so.1.1.0")
+        );
+
+        // Idempotent second run.
+        assert_eq!(ensure_soname_symlinks(bin), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_gz_preserves_symlinks_and_flattens_safely() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let mut tar_bytes = Vec::new();
+        {
+            let gz = GzEncoder::new(&mut tar_bytes, Compression::default());
+            let mut builder = tar::Builder::new(gz);
+
+            let add_file = |b: &mut tar::Builder<_>, path: &str, content: &[u8]| {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(content.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                b.append_data(&mut hdr, path, content).unwrap();
+            };
+
+            add_file(&mut builder, "build/bin/llama-server", b"#!/bin/sh\n");
+            add_file(&mut builder, "build/bin/libllama.so.1.1.0", b"elf-body");
+
+            // Symlink inside archive (like official llama.cpp tarballs)
+            let mut sym = tar::Header::new_gnu();
+            sym.set_entry_type(tar::EntryType::Symlink);
+            sym.set_size(0);
+            sym.set_mode(0o777);
+            builder
+                .append_link(&mut sym, "build/bin/libllama.so.1", "libllama.so.1.1.0")
+                .unwrap();
+
+            // Chained symlink
+            let mut sym2 = tar::Header::new_gnu();
+            sym2.set_entry_type(tar::EntryType::Symlink);
+            sym2.set_size(0);
+            sym2.set_mode(0o777);
+            builder
+                .append_link(&mut sym2, "build/bin/libllama.so", "libllama.so.1")
+                .unwrap();
+
+            // Malicious traversal symlink target pointing outside bin_dir -> flattened/ignored
+            let mut evil = tar::Header::new_gnu();
+            evil.set_entry_type(tar::EntryType::Symlink);
+            evil.set_size(0);
+            evil.set_mode(0o777);
+            builder
+                .append_link(&mut evil, "build/bin/evil.so", "../../../etc/passwd")
+                .unwrap();
+
+            let gz = builder.into_inner().unwrap();
+            gz.finish().unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let server_path = extract_tar_gz(&tar_bytes, dir.path()).unwrap();
+        assert_eq!(server_path, dir.path().join("llama-server"));
+        assert!(dir.path().join("libllama.so.1.1.0").is_file());
+        assert_eq!(
+            std::fs::read_link(dir.path().join("libllama.so.1")).unwrap(),
+            std::path::Path::new("libllama.so.1.1.0")
+        );
+        assert_eq!(
+            std::fs::read_link(dir.path().join("libllama.so")).unwrap(),
+            std::path::Path::new("libllama.so.1")
+        );
+        // Traversal target `passwd` doesn't exist in bin_dir, so symlink is not created.
+        assert!(dir.path().join("evil.so").symlink_metadata().is_err());
     }
 }

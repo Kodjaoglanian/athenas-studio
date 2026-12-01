@@ -707,15 +707,28 @@ fn skip_gguf_value<R: std::io::Read + std::io::Seek>(
 ///
 /// Stream-reads the header (metadata KV + tensor info section) and checks:
 /// - the tensor info section is fully readable (truncated header)
-/// - every decoder layer `0..block_count` has at least one `blk.{i}.*` tensor
-/// - `blk.{i}.attn_norm.weight` uniformity when present in layer 0
+/// - for non-split files, every declared layer `0..block_count` (excluding
+///   optional MTP/nextn tail layers) has at least one `blk.{i}.*`,
+///   `enc.blk.{i}.*`, or `dec.blk.{i}.*` tensor
 /// - file size covers the largest declared tensor extent (truncated weights)
+///
+/// Intentionally avoids requiring a single hardcoded tensor name such as
+/// `blk.{i}.attn_norm.weight` on every layer, because valid hybrid and
+/// non-standard architectures (`inkling2`/`inkling2_loop`, `nemotron_h`,
+/// `deci`, `jamba`, `lfm2`, `qwen3next`, `mamba`, `rwkv`, etc.) legitimately
+/// use per-projection norms (`attn_q_inp_norm`), SSM norms (`ssm_norm`), or
+/// FFN-only/non-attention layers.
 ///
 /// Returns Ok when the file is fine or when there's not enough info to judge
 /// (unknown arch, no block_count) — llama.cpp stays the final arbiter.
 pub fn validate_gguf(path: &std::path::Path) -> std::result::Result<(), String> {
     use std::io::Read;
 
+    fn r_u16(r: &mut impl Read) -> Option<u16> {
+        let mut b = [0u8; 2];
+        r.read_exact(&mut b).ok()?;
+        Some(u16::from_le_bytes(b))
+    }
     fn r_u32(r: &mut impl Read) -> Option<u32> {
         let mut b = [0u8; 4];
         r.read_exact(&mut b).ok()?;
@@ -790,6 +803,7 @@ pub fn validate_gguf(path: &std::path::Path) -> std::result::Result<(), String> 
     let mut arch = String::new();
     let mut alignment = 32u64;
     let mut nextn_layers = 0u32;
+    let mut split_count = 1u32;
     let mut block_counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     for _ in 0..kv_count {
         let key = r_string(&mut r, true).ok_or_else(|| corrupt("bad metadata key"))?;
@@ -798,6 +812,10 @@ pub fn validate_gguf(path: &std::path::Path) -> std::result::Result<(), String> 
             arch = r_string(&mut r, true).ok_or_else(|| corrupt("bad architecture"))?;
         } else if key == "general.alignment" && vtype == 4 {
             alignment = r_u32(&mut r).unwrap_or(32).max(1) as u64;
+        } else if key == "split.count" && vtype == 2 {
+            split_count = r_u16(&mut r).unwrap_or(1) as u32;
+        } else if key == "split.count" && vtype == 4 {
+            split_count = r_u32(&mut r).unwrap_or(1);
         } else if key.ends_with(".block_count") && vtype == 4 {
             block_counts.insert(key, r_u32(&mut r).unwrap_or(0));
         } else if key.ends_with(".nextn_predict_layers") && vtype == 4 {
@@ -817,11 +835,17 @@ pub fn validate_gguf(path: &std::path::Path) -> std::result::Result<(), String> 
     // MTP/nextn layers are counted in block_count but converters may omit
     // their tensors (e.g. qwen35: block_count=33 with only blk.0..31
     // written — llama.cpp #26916/#24737). Only the trunk is required.
-    let required_layers = block_count.saturating_sub(nextn_layers as usize);
+    // Split GGUFs distribute layers across shards, so per-layer completeness
+    // cannot be verified from a single shard.
+    let check_layers = split_count <= 1;
+    let required_layers = if check_layers {
+        block_count.saturating_sub(nextn_layers as usize)
+    } else {
+        0
+    };
 
     // Tensor infos: name, n_dims, dims[n_dims], dtype, offset.
     let mut layer_found = vec![false; required_layers];
-    let mut layer_attn_norm = vec![false; required_layers];
     let mut max_end = 0u64;
     for t in 0..tensor_count {
         let name = r_string(&mut r, true)
@@ -837,18 +861,23 @@ pub fn validate_gguf(path: &std::path::Path) -> std::result::Result<(), String> 
         let dtype = r_u32(&mut r).ok_or_else(|| corrupt("dtype cut"))?;
         let offset = r_u64(&mut r).ok_or_else(|| corrupt("offset cut"))?;
 
-        if let Some(rest) = name.strip_prefix("blk.") {
+        let layer_rest = name
+            .strip_prefix("blk.")
+            .or_else(|| name.strip_prefix("enc.blk."))
+            .or_else(|| name.strip_prefix("dec.blk."));
+        if let Some(rest) = layer_rest {
             if let Some(idx) = rest.split('.').next().and_then(|s| s.parse::<usize>().ok()) {
                 if idx < required_layers {
                     layer_found[idx] = true;
-                    if name == format!("blk.{idx}.attn_norm.weight") {
-                        layer_attn_norm[idx] = true;
-                    }
                 }
             }
         }
         if let Some(nbytes) = ggml_type_nbytes(dtype, elements) {
             max_end = max_end.max(offset.saturating_add(nbytes));
+        } else if elements > 0 {
+            // Unknown/newer quant type: we don't know the exact byte size,
+            // but at least the tensor's starting offset must lie inside the file.
+            max_end = max_end.max(offset.saturating_add(1));
         }
     }
 
@@ -870,26 +899,6 @@ pub fn validate_gguf(path: &std::path::Path) -> std::result::Result<(), String> 
                 missing[0],
                 path.display()
             ));
-        }
-        // attn_norm uniformity: if layer 0 has it, llama.cpp requires it on
-        // every layer (this is exactly its check_tensor_dims failure mode).
-        if layer_attn_norm[0] {
-            let missing: Vec<usize> = (0..required_layers)
-                .filter(|i| !layer_attn_norm[*i])
-                .collect();
-            if !missing.is_empty() {
-                return Err(format!(
-                    "GGUF is missing 'blk.{}.attn_norm.weight'{} — \
-                     the file is truncated or corrupt; re-download it: {}",
-                    missing[0],
-                    if missing.len() > 1 {
-                        format!(" and {} more layers", missing.len() - 1)
-                    } else {
-                        String::new()
-                    },
-                    path.display()
-                ));
-            }
         }
     }
 
@@ -1705,24 +1714,115 @@ mod tests {
     }
 
     #[test]
-    fn validate_gguf_missing_attn_norm() {
+    fn validate_gguf_hybrid_without_uniform_attn_norm() {
         let dir = std::env::temp_dir().join(format!("athenas-gguf-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        // blk.1 exists but lacks attn_norm (the exact check_tensor_dims failure)
+        // Hybrid architectures (e.g. inkling2_loop, nemotron_h, deci, jamba)
+        // legitimately omit blk.{i}.attn_norm.weight on some layers and use
+        // per-projection norms (attn_q_inp_norm), SSM norms, or FFN-only blocks.
         let path = write_full_gguf(
             &dir,
-            "nonorm.gguf",
-            2,
+            "hybrid.gguf",
+            3,
             0,
             &[
                 ("blk.0.attn_norm.weight", 0, 0),
-                ("blk.1.ffn_norm.weight", 128, 0),
+                ("blk.1.attn_q_inp_norm.weight", 128, 0),
+                ("blk.1.attn_k_inp_norm.weight", 256, 0),
+                ("blk.1.attn_v_inp_norm.weight", 384, 0),
+                ("blk.2.ffn_norm.weight", 512, 0),
+            ],
+            640,
+            false,
+        );
+        assert!(validate_gguf(&path).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validate_gguf_encoder_decoder_layers() {
+        let dir = std::env::temp_dir().join(format!("athenas-gguf-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_full_gguf(
+            &dir,
+            "encdec.gguf",
+            2,
+            0,
+            &[
+                ("enc.blk.0.attn_norm.weight", 0, 0),
+                ("enc.blk.1.attn_norm.weight", 128, 0),
             ],
             256,
             false,
         );
+        assert!(validate_gguf(&path).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validate_gguf_split_shard_allows_partial_layers_but_checks_truncation() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("athenas-gguf-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let build_split = |payload_len: usize, name: &str| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor in shard 1
+            buf.extend_from_slice(&3u64.to_le_bytes()); // kv_count
+            buf.extend_from_slice(&gguf_string("general.architecture"));
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            buf.extend_from_slice(&gguf_string("llama"));
+            buf.extend_from_slice(&gguf_string("llama.block_count"));
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&4u32.to_le_bytes()); // 4 layers total across shards
+            buf.extend_from_slice(&gguf_string("split.count"));
+            buf.extend_from_slice(&2u32.to_le_bytes()); // UINT16
+            buf.extend_from_slice(&2u16.to_le_bytes()); // 2 shards
+            buf.extend_from_slice(&gguf_string("blk.0.attn_norm.weight"));
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&32u64.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // F32 = 128 bytes
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            while buf.len() % 32 != 0 {
+                buf.push(0);
+            }
+            buf.extend(std::iter::repeat_n(0u8, payload_len));
+            let path = dir.join(name);
+            std::fs::File::create(&path)
+                .unwrap()
+                .write_all(&buf)
+                .unwrap();
+            path
+        };
+
+        let ok_shard = build_split(128, "shard-ok.gguf");
+        assert!(validate_gguf(&ok_shard).is_ok());
+
+        let trunc_shard = build_split(64, "shard-trunc.gguf");
+        let err = validate_gguf(&trunc_shard).unwrap_err();
+        assert!(err.contains("truncated"), "unexpected: {err}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validate_gguf_unknown_dtype_truncation_detected() {
+        let dir = std::env::temp_dir().join(format!("athenas-gguf-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // dtype 42 is unknown to ggml_type_nbytes, but its offset (512) exceeds payload (64)
+        let path = write_full_gguf(
+            &dir,
+            "unknown-dtype-trunc.gguf",
+            1,
+            0,
+            &[("blk.0.attn_q.weight", 512, 42)],
+            64,
+            false,
+        );
         let err = validate_gguf(&path).unwrap_err();
-        assert!(err.contains("blk.1.attn_norm.weight"), "unexpected: {err}");
+        assert!(err.contains("truncated"), "unexpected: {err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
