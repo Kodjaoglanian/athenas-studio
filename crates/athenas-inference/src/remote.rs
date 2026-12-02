@@ -154,18 +154,16 @@ impl Backend for RemoteBackend {
                     .collect::<Vec<_>>()
             });
 
-        let text = if !reasoning.is_empty() {
-            format!("<think>{reasoning}</think>\n{content}")
+        let reasoning_content = if !reasoning.is_empty() {
+            Some(reasoning.to_string())
         } else {
-            content
+            None
         };
         Ok(ChatResponse {
             model: self.model_name.clone(),
-            message: crate::types::ChatMessage {
-                role: crate::types::Role::Assistant,
-                content: crate::types::MessageContent::Text(text),
-            },
+            message: crate::types::ChatMessage::assistant(content),
             stats,
+            reasoning_content,
             tool_calls,
             finish_reason: finish,
         })
@@ -213,6 +211,7 @@ impl Backend for RemoteBackend {
                                 done: true,
                                 is_reasoning: false,
                                 stats: None,
+                                ..Default::default()
                             })
                             .await;
                         return Ok(());
@@ -230,6 +229,7 @@ impl Backend for RemoteBackend {
                                         done: false,
                                         is_reasoning: true,
                                         stats: None,
+                                        ..Default::default()
                                     })
                                     .await
                                     .is_err()
@@ -248,6 +248,7 @@ impl Backend for RemoteBackend {
                                         done: false,
                                         is_reasoning: false,
                                         stats: None,
+                                        ..Default::default()
                                     })
                                     .await
                                     .is_err()
@@ -255,10 +256,24 @@ impl Backend for RemoteBackend {
                                 return Ok(());
                             }
                         }
-                        if json
+                        if let Some(tc) = delta
+                            .and_then(|d| d.get("tool_calls"))
+                            .filter(|v| v.as_array().map(|a| !a.is_empty()).unwrap_or(false))
+                        {
+                            if tx
+                                .send(StreamChunk {
+                                    tool_calls_delta: Some(tc.clone()),
+                                    ..Default::default()
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
+                        if let Some(reason) = json
                             .pointer("/choices/0/finish_reason")
                             .and_then(|f| f.as_str())
-                            .is_some()
                         {
                             let stats = json.get("usage").map(|u| crate::types::InferenceStats {
                                 tokens_generated: u
@@ -280,6 +295,8 @@ impl Backend for RemoteBackend {
                                     done: true,
                                     is_reasoning: false,
                                     stats,
+                                    tool_calls_delta: None,
+                                    finish_reason: Some(reason.to_string()),
                                 })
                                 .await;
                             return Ok(());
@@ -294,6 +311,7 @@ impl Backend for RemoteBackend {
                 done: true,
                 is_reasoning: false,
                 stats: None,
+                ..Default::default()
             })
             .await;
         Ok(())
@@ -393,6 +411,7 @@ impl Backend for RemoteBackend {
                                 done: true,
                                 is_reasoning: false,
                                 stats: None,
+                                ..Default::default()
                             })
                             .await;
                         return Ok(());
@@ -406,6 +425,7 @@ impl Backend for RemoteBackend {
                                         done: false,
                                         is_reasoning: false,
                                         stats: None,
+                                        ..Default::default()
                                     })
                                     .await
                                     .is_err()
@@ -438,6 +458,7 @@ impl Backend for RemoteBackend {
                                     done: true,
                                     is_reasoning: false,
                                     stats,
+                                    ..Default::default()
                                 })
                                 .await;
                             return Ok(());
@@ -452,6 +473,7 @@ impl Backend for RemoteBackend {
                 done: true,
                 is_reasoning: false,
                 stats: None,
+                ..Default::default()
             })
             .await;
         Ok(())

@@ -296,6 +296,12 @@ impl Backend for VllmBackend {
             .unwrap_or("")
             .to_string();
 
+        let reasoning_content = result
+            .pointer("/choices/0/message/reasoning_content")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
         let usage = result.get("usage");
         let prompt_tokens = usage
             .and_then(|u| u.get("prompt_tokens"))
@@ -315,6 +321,7 @@ impl Backend for VllmBackend {
                 time_total_ms: 0,
                 tokens_per_second: 0.0,
             },
+            reasoning_content,
             tool_calls: None,
             finish_reason: None,
         })
@@ -402,14 +409,35 @@ impl Backend for VllmBackend {
                             done: true,
                             is_reasoning: false,
                             stats: None,
+                            ..Default::default()
                         })
                         .await;
                     return Ok(());
                 }
 
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
-                    let content = json
-                        .pointer("/choices/0/delta/content")
+                    let delta = json.pointer("/choices/0/delta");
+                    let reasoning = delta
+                        .and_then(|d| d.get("reasoning_content"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !reasoning.is_empty()
+                        && tx
+                            .send(StreamChunk {
+                                text: reasoning.to_string(),
+                                done: false,
+                                is_reasoning: true,
+                                stats: None,
+                                ..Default::default()
+                            })
+                            .await
+                            .is_err()
+                    {
+                        return Ok(());
+                    }
+
+                    let content = delta
+                        .and_then(|d| d.get("content"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
 
@@ -420,11 +448,28 @@ impl Backend for VllmBackend {
                                 done: false,
                                 is_reasoning: false,
                                 stats: None,
+                                ..Default::default()
                             })
                             .await
                             .is_err()
                     {
                         return Ok(());
+                    }
+
+                    if let Some(tc) = delta
+                        .and_then(|d| d.get("tool_calls"))
+                        .filter(|v| v.as_array().map(|a| !a.is_empty()).unwrap_or(false))
+                    {
+                        if tx
+                            .send(StreamChunk {
+                                tool_calls_delta: Some(tc.clone()),
+                                ..Default::default()
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
                     }
 
                     let finish = json
@@ -453,6 +498,8 @@ impl Backend for VllmBackend {
                                     done: true,
                                     is_reasoning: false,
                                     stats,
+                                    tool_calls_delta: None,
+                                    finish_reason: Some(reason.to_string()),
                                 })
                                 .await;
                             return Ok(());
@@ -468,6 +515,7 @@ impl Backend for VllmBackend {
                 done: true,
                 is_reasoning: false,
                 stats: None,
+                ..Default::default()
             })
             .await;
         Ok(())
@@ -606,6 +654,7 @@ impl Backend for VllmBackend {
                             done: true,
                             is_reasoning: false,
                             stats: None,
+                            ..Default::default()
                         })
                         .await;
                     return Ok(());
@@ -624,6 +673,7 @@ impl Backend for VllmBackend {
                                 done: false,
                                 is_reasoning: false,
                                 stats: None,
+                                ..Default::default()
                             })
                             .await
                             .is_err()
@@ -642,6 +692,7 @@ impl Backend for VllmBackend {
                                     done: true,
                                     is_reasoning: false,
                                     stats: None,
+                                    ..Default::default()
                                 })
                                 .await;
                             return Ok(());
@@ -657,6 +708,7 @@ impl Backend for VllmBackend {
                 done: true,
                 is_reasoning: false,
                 stats: None,
+                ..Default::default()
             })
             .await;
         Ok(())

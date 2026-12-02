@@ -1948,10 +1948,7 @@ impl TuiApp {
         let mut messages: Vec<ChatMessage> = Vec::new();
 
         if !self.chat_state.system_prompt.is_empty() {
-            messages.push(ChatMessage {
-                role: Role::System,
-                content: MessageContent::Text(self.chat_state.system_prompt.clone()),
-            });
+            messages.push(ChatMessage::system(self.chat_state.system_prompt.clone()));
         }
 
         messages.extend(
@@ -1968,6 +1965,9 @@ impl TuiApp {
                     ChatMessage {
                         role,
                         content: MessageContent::Text(m.content.clone()),
+                        name: None,
+                        tool_calls: None,
+                        tool_call_id: None,
                     }
                 }),
         );
@@ -1985,6 +1985,7 @@ impl TuiApp {
             tool_choice: None,
             response_format: None,
             grammar: None,
+            reasoning_effort: None,
         };
 
         let backend_ref: Option<Box<dyn Backend>> = if let Some(ref b) = self.backend {
@@ -2021,12 +2022,26 @@ impl TuiApp {
                     result = backend.chat(req) => {
                         match result {
                             Ok(resp) => {
+                                if let Some(reasoning) = resp.reasoning_content {
+                                    if !reasoning.is_empty() {
+                                        let _ = tx
+                                            .send(ChatStreamEvent::Chunk(StreamChunk {
+                                                text: reasoning,
+                                                done: false,
+                                                is_reasoning: true,
+                                                stats: None,
+                                                ..Default::default()
+                                            }))
+                                            .await;
+                                    }
+                                }
                                 let _ = tx
                                     .send(ChatStreamEvent::Chunk(StreamChunk {
                                         text: resp.message.content.as_text(),
                                         done: false,
                                         is_reasoning: false,
                                         stats: None,
+                                        ..Default::default()
                                     }))
                                     .await;
                                 let _ = tx
@@ -2035,6 +2050,7 @@ impl TuiApp {
                                         done: true,
                                         is_reasoning: false,
                                         stats: Some(resp.stats),
+                                        ..Default::default()
                                     }))
                                     .await;
                             }

@@ -113,6 +113,7 @@ pub async fn run(
             tool_choice: None,
             response_format: None,
             grammar: None,
+            reasoning_effort: None,
         };
 
         let (tx, mut rx) = mpsc::channel::<StreamChunk>(100);
@@ -128,7 +129,7 @@ pub async fn run(
                     if let Some(stats) = chunk.stats {
                         tps = stats.tokens_per_second;
                     }
-                } else {
+                } else if !chunk.is_reasoning && !chunk.text.is_empty() {
                     print!("{}", chunk.text);
                     std::io::Write::flush(&mut std::io::stdout()).ok();
                     full_response.push_str(&chunk.text);

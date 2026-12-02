@@ -822,6 +822,8 @@ struct ChatCompletionRequest {
     response_format: Option<serde_json::Value>,
     /// GBNF grammar string for grammar-constrained generation
     grammar: Option<String>,
+    /// Optional per-request reasoning effort ("none", "minimal", "low", "medium", "high")
+    reasoning_effort: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -1040,6 +1042,9 @@ async fn chat_completions(
             ChatMessage {
                 role,
                 content: m.content.clone(),
+                name: m.name.clone(),
+                tool_calls: m.tool_calls.clone(),
+                tool_call_id: m.tool_call_id.clone(),
             }
         })
         .collect();
@@ -1082,6 +1087,7 @@ async fn chat_completions(
         tool_choice: req.tool_choice.clone(),
         response_format: req.response_format.clone(),
         grammar: req.grammar.clone(),
+        reasoning_effort: req.reasoning_effort.clone(),
     };
 
     let model_id = chat_req.model.clone();
@@ -1235,7 +1241,11 @@ async fn chat_completions(
                         }
                     }
 
-                    let json = serde_json::json!({
+                    let finish_reason = chunk
+                        .finish_reason
+                        .clone()
+                        .unwrap_or_else(|| "stop".to_string());
+                    let mut json = serde_json::json!({
                         "id": stream_id,
                         "object": "chat.completion.chunk",
                         "created": created,
@@ -1243,21 +1253,27 @@ async fn chat_completions(
                         "choices": [{
                             "index": 0,
                             "delta": {},
-                            "finish_reason": "stop",
+                            "finish_reason": finish_reason,
                         }],
                     });
+                    if let Some(stats) = &chunk.stats {
+                        json["usage"] = serde_json::json!({
+                            "prompt_tokens": stats.tokens_prompt,
+                            "completion_tokens": stats.tokens_generated,
+                            "total_tokens": stats.tokens_prompt + stats.tokens_generated,
+                        });
+                    }
                     yield Ok::<Event, std::convert::Infallible>(
                         Event::default().data(json.to_string())
                     );
                     yield Ok(Event::default().data("[DONE]"));
                     break;
                 }
-                full_text.push_str(&chunk.text);
-                let delta = if first_chunk {
-                    first_chunk = false;
-                    serde_json::json!({"role": "assistant", "content": chunk.text})
-                } else {
-                    serde_json::json!({"content": chunk.text})
+                if !chunk.is_reasoning && !chunk.text.is_empty() {
+                    full_text.push_str(&chunk.text);
+                }
+                let Some(delta) = build_chat_stream_delta(&chunk, &mut first_chunk) else {
+                    continue;
                 };
                 let json = serde_json::json!({
                     "id": stream_id,
@@ -1339,6 +1355,12 @@ async fn chat_completions(
                     "role": "assistant",
                     "content": resp.message.content.as_text(),
                 });
+                if let Some(ref reasoning) = resp.reasoning_content {
+                    if !reasoning.is_empty() {
+                        message_json["reasoning_content"] =
+                            serde_json::Value::String(reasoning.clone());
+                    }
+                }
                 if let Some(ref tool_calls) = resp.tool_calls {
                     message_json["tool_calls"] =
                         serde_json::to_value(tool_calls).unwrap_or(serde_json::Value::Null);
@@ -3102,6 +3124,9 @@ fn parse_responses_input(
                     messages.push(ChatMessage {
                         role: role_enum,
                         content,
+                        name: None,
+                        tool_calls: None,
+                        tool_call_id: None,
                     });
                 }
             }
@@ -3187,6 +3212,7 @@ async fn responses(
         tool_choice: req.tool_choice.clone(),
         response_format: req.response_format.clone(),
         grammar: req.grammar.clone(),
+        reasoning_effort: None,
     };
 
     let model_id = chat_req.model.clone();
@@ -3287,6 +3313,22 @@ async fn responses(
                     yield Ok(Event::default().data("[DONE]"));
                     break;
                 }
+                if chunk.is_reasoning {
+                    if !chunk.text.is_empty() {
+                        let json = serde_json::json!({
+                            "id": response_id,
+                            "object": "response.reasoning_text.delta",
+                            "delta": chunk.text,
+                        });
+                        yield Ok::<Event, std::convert::Infallible>(
+                            Event::default().data(json.to_string())
+                        );
+                    }
+                    continue;
+                }
+                if chunk.text.is_empty() {
+                    continue;
+                }
                 full_text.push_str(&chunk.text);
                 let json = serde_json::json!({
                     "id": response_id,
@@ -3342,16 +3384,27 @@ async fn responses(
                 let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
                 let output_text = resp.message.content.as_text();
 
+                let mut output_items = Vec::new();
+                if let Some(ref reasoning) = resp.reasoning_content {
+                    if !reasoning.is_empty() {
+                        output_items.push(serde_json::json!({
+                            "type": "reasoning",
+                            "summary": [{"type": "summary_text", "text": reasoning}],
+                        }));
+                    }
+                }
+                output_items.push(serde_json::json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": output_text}],
+                }));
+
                 let json = serde_json::json!({
                     "id": response_id,
                     "object": "response",
                     "created_at": chrono::Utc::now().timestamp(),
                     "model": public_model,
-                    "output": [{
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": output_text}],
-                    }],
+                    "output": output_items,
                     "output_text": output_text,
                     "usage": {
                         "input_tokens": resp.stats.tokens_prompt,
@@ -4575,6 +4628,48 @@ async fn cache_clear(
     }
 }
 
+/// Build an OpenAI-compatible SSE `delta` object from a backend `StreamChunk`.
+/// Reasoning tokens go to `delta.reasoning_content` (never `delta.content`) so
+/// clients such as OpenCode can separate thinking traces from the final answer.
+fn build_chat_stream_delta(
+    chunk: &StreamChunk,
+    first_chunk: &mut bool,
+) -> Option<serde_json::Value> {
+    let mut delta = serde_json::Map::new();
+    if chunk.is_reasoning {
+        if chunk.text.is_empty() {
+            return None;
+        }
+        if *first_chunk {
+            *first_chunk = false;
+            delta.insert("role".to_string(), serde_json::json!("assistant"));
+        }
+        delta.insert(
+            "reasoning_content".to_string(),
+            serde_json::json!(chunk.text),
+        );
+        return Some(serde_json::Value::Object(delta));
+    }
+
+    let has_text = !chunk.text.is_empty();
+    let has_tool_calls = chunk.tool_calls_delta.is_some();
+    if !has_text && !has_tool_calls {
+        return None;
+    }
+
+    if *first_chunk {
+        *first_chunk = false;
+        delta.insert("role".to_string(), serde_json::json!("assistant"));
+    }
+    if has_text {
+        delta.insert("content".to_string(), serde_json::json!(chunk.text));
+    }
+    if let Some(ref tc) = chunk.tool_calls_delta {
+        delta.insert("tool_calls".to_string(), tc.clone());
+    }
+    Some(serde_json::Value::Object(delta))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4753,6 +4848,46 @@ mod tests {
             check_auth_for_key_mgmt(&admin_headers, &state, remote_ip).await,
             AdminAuthResult::Allowed
         ));
+    }
+
+    #[test]
+    fn build_chat_stream_delta_separates_reasoning_content_and_tool_calls() {
+        let mut first = true;
+
+        // First chunk is reasoning -> emits role + reasoning_content, never content
+        let reasoning_chunk = StreamChunk {
+            text: "Let me think...".to_string(),
+            is_reasoning: true,
+            ..Default::default()
+        };
+        let d1 = build_chat_stream_delta(&reasoning_chunk, &mut first).unwrap();
+        assert_eq!(d1["role"], "assistant");
+        assert_eq!(d1["reasoning_content"], "Let me think...");
+        assert!(d1.get("content").is_none());
+        assert!(!first);
+
+        // Next chunk is normal answer content -> emits content only
+        let content_chunk = StreamChunk {
+            text: "Hello!".to_string(),
+            is_reasoning: false,
+            ..Default::default()
+        };
+        let d2 = build_chat_stream_delta(&content_chunk, &mut first).unwrap();
+        assert!(d2.get("role").is_none());
+        assert!(d2.get("reasoning_content").is_none());
+        assert_eq!(d2["content"], "Hello!");
+
+        // Tool calls delta -> emits tool_calls without bogus empty content
+        let tc_chunk = StreamChunk {
+            tool_calls_delta: Some(serde_json::json!([{"index": 0, "id": "call_1"}])),
+            ..Default::default()
+        };
+        let d3 = build_chat_stream_delta(&tc_chunk, &mut first).unwrap();
+        assert!(d3.get("content").is_none());
+        assert!(d3["tool_calls"].is_array());
+
+        // Empty chunk -> skipped
+        assert!(build_chat_stream_delta(&StreamChunk::default(), &mut first).is_none());
     }
 
     fn test_app_state() -> AppState {

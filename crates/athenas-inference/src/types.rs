@@ -93,6 +93,12 @@ impl From<&str> for MessageContent {
 pub struct ChatMessage {
     pub role: Role,
     pub content: MessageContent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl ChatMessage {
@@ -100,18 +106,27 @@ impl ChatMessage {
         Self {
             role: Role::System,
             content: MessageContent::Text(content.into()),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
         }
     }
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             role: Role::User,
             content: MessageContent::Text(content.into()),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
         }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
         Self {
             role: Role::Assistant,
             content: MessageContent::Text(content.into()),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
         }
     }
     /// Create a user message with multimodal content (text + images)
@@ -119,6 +134,9 @@ impl ChatMessage {
         Self {
             role: Role::User,
             content: MessageContent::Parts(parts),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
         }
     }
 }
@@ -145,6 +163,9 @@ pub struct ChatRequest {
     /// GBNF grammar string for grammar-constrained generation
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grammar: Option<String>,
+    /// Optional per-request reasoning effort ("none", "minimal", "low", "medium", "high")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 impl Default for ChatRequest {
@@ -162,6 +183,7 @@ impl Default for ChatRequest {
             tool_choice: None,
             response_format: None,
             grammar: None,
+            reasoning_effort: None,
         }
     }
 }
@@ -171,6 +193,9 @@ pub struct ChatResponse {
     pub model: String,
     pub message: ChatMessage,
     pub stats: InferenceStats,
+    /// Separated reasoning/thinking trace (OpenAI-compatible `reasoning_content`), if any
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     /// Tool calls from the model (if function calling was used)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
@@ -212,7 +237,7 @@ pub struct InferenceStats {
     pub tokens_per_second: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StreamChunk {
     pub text: String,
     pub done: bool,
@@ -220,6 +245,12 @@ pub struct StreamChunk {
     /// True if this chunk is reasoning/thinking content (not regular response)
     #[serde(default)]
     pub is_reasoning: bool,
+    /// Incremental OpenAI `delta.tool_calls` payload (when streaming tool calls)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls_delta: Option<serde_json::Value>,
+    /// Final finish reason on the terminating chunk ("stop", "tool_calls", "length", etc.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

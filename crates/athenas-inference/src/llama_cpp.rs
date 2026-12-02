@@ -167,12 +167,12 @@ impl LlamaCppBackend {
             decision_mode: false,
             server_handle: None,
             server_port: 0,
-            // Timeout for requests to llama-server. Prompt processing can
-            // be slow on some hardware (e.g. 18 tokens/sec for a 2000-token
-            // prompt = 111s). 300s gives enough headroom for large prompts
-            // while still catching genuinely stuck requests.
+            // Read timeout for requests to llama-server. Prompt processing on
+            // large coding-agent contexts (10k-16k tokens on iGPU/CPU) plus
+            // long streaming generations can easily exceed 300s total, so use
+            // a per-read timeout instead of a hard total-request timeout.
             client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(300))
+                .read_timeout(std::time::Duration::from_secs(600))
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .http1_only()
                 .build()
@@ -1201,21 +1201,7 @@ impl Backend for LlamaCppBackend {
         let messages: Vec<serde_json::Value> = request
             .messages
             .iter()
-            .map(|m| {
-                let role = match m.role {
-                    Role::System => "system",
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                    Role::Tool => "tool",
-                };
-                let content = match &m.content {
-                    MessageContent::Text(s) => serde_json::Value::String(s.clone()),
-                    MessageContent::Parts(parts) => {
-                        serde_json::to_value(parts).unwrap_or(serde_json::Value::Null)
-                    }
-                };
-                serde_json::json!({"role": role, "content": content})
-            })
+            .map(serialize_chat_message)
             .collect();
 
         let mut body = serde_json::json!({
@@ -1226,8 +1212,12 @@ impl Backend for LlamaCppBackend {
             "max_tokens": request.max_tokens.unwrap_or(2048),
             "stream": false,
             "stop": request.stop.as_deref().unwrap_or(&[]),
-            "chat_template_kwargs": {"enable_thinking": self.reasoning_enabled},
         });
+        apply_reasoning_overrides(
+            &mut body,
+            self.reasoning_enabled,
+            request.reasoning_effort.as_deref(),
+        );
 
         if let Some(ref tools) = request.tools {
             body["tools"] = tools.clone();
@@ -1287,19 +1277,16 @@ impl Backend for LlamaCppBackend {
             .unwrap_or("")
             .to_string();
 
-        // If content is empty, try reasoning_content (Qwen3.5 thinking mode)
-        let content = if content.is_empty() {
-            result
-                .get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("message"))
-                .and_then(|m| m.get("reasoning_content"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        } else {
-            content
-        };
+        // Keep reasoning_content separated from message.content so OpenAI
+        // clients (e.g. OpenCode) can render or hide thinking cleanly.
+        let reasoning_content = result
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("reasoning_content"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
 
         let usage = result.get("usage");
         let tokens_prompt = usage
@@ -1375,6 +1362,7 @@ impl Backend for LlamaCppBackend {
             model: self.model_name.clone(),
             message: ChatMessage::assistant(content),
             stats,
+            reasoning_content,
             tool_calls,
             finish_reason,
         })
@@ -1398,21 +1386,7 @@ impl Backend for LlamaCppBackend {
         let messages: Vec<serde_json::Value> = request
             .messages
             .iter()
-            .map(|m| {
-                let role = match m.role {
-                    Role::System => "system",
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                    Role::Tool => "tool",
-                };
-                let content = match &m.content {
-                    MessageContent::Text(s) => serde_json::Value::String(s.clone()),
-                    MessageContent::Parts(parts) => {
-                        serde_json::to_value(parts).unwrap_or(serde_json::Value::Null)
-                    }
-                };
-                serde_json::json!({"role": role, "content": content})
-            })
+            .map(serialize_chat_message)
             .collect();
 
         let mut body = serde_json::json!({
@@ -1425,8 +1399,12 @@ impl Backend for LlamaCppBackend {
             "stream_options": {"include_usage": true},
             "timings_per_token": true,
             "stop": request.stop.as_deref().unwrap_or(&[]),
-            "chat_template_kwargs": {"enable_thinking": self.reasoning_enabled},
         });
+        apply_reasoning_overrides(
+            &mut body,
+            self.reasoning_enabled,
+            request.reasoning_effort.as_deref(),
+        );
 
         if let Some(ref tools) = request.tools {
             body["tools"] = tools.clone();
@@ -1506,6 +1484,7 @@ impl Backend for LlamaCppBackend {
                                     time_total_ms: (elapsed * 1000.0) as u64,
                                     tokens_per_second: tps,
                                 }),
+                                ..Default::default()
                             })
                             .await;
                         return Ok(());
@@ -1541,6 +1520,7 @@ impl Backend for LlamaCppBackend {
                                 time_total_ms: (elapsed * 1000.0) as u64,
                                 tokens_per_second: tps,
                             }),
+                            ..Default::default()
                         })
                         .await;
                     return Ok(());
@@ -1584,6 +1564,7 @@ impl Backend for LlamaCppBackend {
                                     time_total_ms: (elapsed * 1000.0) as u64,
                                     tokens_per_second: tps,
                                 }),
+                                ..Default::default()
                             })
                             .await
                             .is_err()
@@ -1613,6 +1594,40 @@ impl Backend for LlamaCppBackend {
                                     time_total_ms: (elapsed * 1000.0) as u64,
                                     tokens_per_second: tps,
                                 }),
+                                ..Default::default()
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
+                    }
+
+                    // Forward incremental tool_calls deltas (function calling in streaming mode)
+                    if let Some(tool_calls) = delta
+                        .and_then(|d| d.get("tool_calls"))
+                        .filter(|tc| tc.as_array().map(|a| !a.is_empty()).unwrap_or(false))
+                    {
+                        token_count += 1;
+                        let elapsed = start_time.elapsed().as_secs_f32();
+                        let tps = if elapsed > 0.0 {
+                            token_count as f32 / elapsed
+                        } else {
+                            0.0
+                        };
+                        if tx
+                            .send(StreamChunk {
+                                text: String::new(),
+                                done: false,
+                                is_reasoning: false,
+                                stats: Some(InferenceStats {
+                                    tokens_generated: token_count,
+                                    tokens_prompt: 0,
+                                    time_total_ms: (elapsed * 1000.0) as u64,
+                                    tokens_per_second: tps,
+                                }),
+                                tool_calls_delta: Some(tool_calls.clone()),
+                                finish_reason: None,
                             })
                             .await
                             .is_err()
@@ -1665,6 +1680,8 @@ impl Backend for LlamaCppBackend {
                                         time_total_ms: (elapsed * 1000.0) as u64,
                                         tokens_per_second: tps,
                                     }),
+                                    tool_calls_delta: None,
+                                    finish_reason: Some(reason.to_string()),
                                 })
                                 .await;
                             return Ok(());
@@ -1691,6 +1708,7 @@ impl Backend for LlamaCppBackend {
                     time_total_ms: (elapsed * 1000.0) as u64,
                     tokens_per_second: tps,
                 }),
+                ..Default::default()
             })
             .await;
         Ok(())
@@ -2266,6 +2284,51 @@ fn auto_detect_draft_model(model_path: &str) -> Option<String> {
     result
 }
 
+fn serialize_chat_message(m: &ChatMessage) -> serde_json::Value {
+    let role = match m.role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    };
+    let content = match &m.content {
+        MessageContent::Text(s) => serde_json::Value::String(s.clone()),
+        MessageContent::Parts(parts) => {
+            serde_json::to_value(parts).unwrap_or(serde_json::Value::Null)
+        }
+    };
+    let mut obj = serde_json::json!({"role": role, "content": content});
+    if let Some(ref name) = m.name {
+        obj["name"] = serde_json::Value::String(name.clone());
+    }
+    if let Some(ref tool_calls) = m.tool_calls {
+        obj["tool_calls"] = tool_calls.clone();
+    }
+    if let Some(ref tool_call_id) = m.tool_call_id {
+        obj["tool_call_id"] = serde_json::Value::String(tool_call_id.clone());
+    }
+    obj
+}
+
+fn apply_reasoning_overrides(
+    body: &mut serde_json::Value,
+    default_reasoning_enabled: bool,
+    reasoning_effort: Option<&str>,
+) {
+    let effort = reasoning_effort.map(str::trim).filter(|s| !s.is_empty());
+    let enable_thinking = match effort {
+        Some(e) if e.eq_ignore_ascii_case("none") || e.eq_ignore_ascii_case("off") || e == "0" => {
+            false
+        }
+        Some(_) => true,
+        None => default_reasoning_enabled,
+    };
+    body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": enable_thinking});
+    if let Some(e) = effort {
+        body["reasoning_effort"] = serde_json::Value::String(e.to_string());
+    }
+}
+
 fn find_free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| {
@@ -2580,5 +2643,50 @@ mod tests {
             stop_flag.load(std::sync::atomic::Ordering::SeqCst),
             "dropping the primary instance must set watchdog_stop"
         );
+    }
+
+    #[test]
+    fn serialize_chat_message_preserves_tool_metadata() {
+        let assistant = ChatMessage {
+            role: Role::Assistant,
+            content: MessageContent::Text(String::new()),
+            name: None,
+            tool_calls: Some(serde_json::json!([{"id": "call_1", "type": "function"}])),
+            tool_call_id: None,
+        };
+        let serialized = serialize_chat_message(&assistant);
+        assert_eq!(serialized["role"], "assistant");
+        assert!(serialized["tool_calls"].is_array());
+        assert!(serialized.get("tool_call_id").is_none());
+
+        let tool = ChatMessage {
+            role: Role::Tool,
+            content: MessageContent::Text("ok".to_string()),
+            name: Some("read_file".to_string()),
+            tool_calls: None,
+            tool_call_id: Some("call_1".to_string()),
+        };
+        let serialized_tool = serialize_chat_message(&tool);
+        assert_eq!(serialized_tool["role"], "tool");
+        assert_eq!(serialized_tool["tool_call_id"], "call_1");
+        assert_eq!(serialized_tool["name"], "read_file");
+    }
+
+    #[test]
+    fn apply_reasoning_overrides_respects_reasoning_effort() {
+        let mut body = serde_json::json!({});
+        apply_reasoning_overrides(&mut body, true, Some("none"));
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body["reasoning_effort"], "none");
+
+        let mut body2 = serde_json::json!({});
+        apply_reasoning_overrides(&mut body2, false, Some("low"));
+        assert_eq!(body2["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(body2["reasoning_effort"], "low");
+
+        let mut body3 = serde_json::json!({});
+        apply_reasoning_overrides(&mut body3, true, None);
+        assert_eq!(body3["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(body3.get("reasoning_effort").is_none());
     }
 }

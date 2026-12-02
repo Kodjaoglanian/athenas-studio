@@ -184,6 +184,7 @@ pub async fn benchmark(model: Option<String>) -> Result<()> {
             tool_choice: None,
             response_format: None,
             grammar: None,
+            reasoning_effort: None,
         };
 
         let start = Instant::now();

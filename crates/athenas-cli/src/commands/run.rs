@@ -61,6 +61,7 @@ pub async fn run(
         tool_choice: None,
         response_format: None,
         grammar: None,
+        reasoning_effort: None,
     };
 
     let response = backend.chat(req).await?;

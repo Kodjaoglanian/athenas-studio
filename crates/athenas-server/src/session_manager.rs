@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use athenas_inference::{ChatMessage, MessageContent, Role};
+use athenas_inference::ChatMessage;
 use tokio::sync::Mutex;
 
 /// Maximum number of messages stored per session (configurable).
@@ -60,10 +60,7 @@ impl Session {
 
         // Prepend system prompt if set
         if let Some(ref sys) = self.system_prompt {
-            all.push(ChatMessage {
-                role: Role::System,
-                content: MessageContent::Text(sys.clone()),
-            });
+            all.push(ChatMessage::system(sys.clone()));
         }
 
         // Add history
@@ -215,12 +212,10 @@ impl Default for SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use athenas_inference::Role;
 
     fn msg(text: &str) -> ChatMessage {
-        ChatMessage {
-            role: Role::User,
-            content: MessageContent::Text(text.to_string()),
-        }
+        ChatMessage::user(text)
     }
 
     #[test]

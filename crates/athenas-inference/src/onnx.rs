@@ -992,6 +992,7 @@ impl Backend for OnnxBackend {
                     model: request.model.clone(),
                     message: crate::types::ChatMessage::assistant(text),
                     stats,
+                    reasoning_content: None,
                     tool_calls: None,
                     finish_reason: Some("stop".to_string()),
                 })
@@ -1025,6 +1026,7 @@ impl Backend for OnnxBackend {
                             done: false,
                             stats: None,
                             is_reasoning: false,
+                            ..Default::default()
                         })
                         .is_ok()
                     },
@@ -1034,6 +1036,7 @@ impl Backend for OnnxBackend {
                     done: true,
                     stats: Some(stats),
                     is_reasoning: false,
+                    ..Default::default()
                 });
                 Ok(())
             });
@@ -1043,6 +1046,7 @@ impl Backend for OnnxBackend {
                     done: true,
                     stats: None,
                     is_reasoning: false,
+                    ..Default::default()
                 });
                 warn!("onnx chat_stream failed: {e}");
             }
@@ -1108,6 +1112,7 @@ impl Backend for OnnxBackend {
                             done: false,
                             stats: None,
                             is_reasoning: false,
+                            ..Default::default()
                         })
                         .is_ok()
                     },
@@ -1117,6 +1122,7 @@ impl Backend for OnnxBackend {
                     done: true,
                     stats: Some(stats),
                     is_reasoning: false,
+                    ..Default::default()
                 });
                 Ok(())
             })
