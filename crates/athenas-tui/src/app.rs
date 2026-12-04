@@ -686,6 +686,40 @@ impl TuiApp {
         let cfg = self.server_panel_state.build_app_config(&self.config);
         self.config = cfg.clone();
         self.settings_state.config = cfg.clone();
+        // Persist per-model profile for the selected model and hot-update the
+        // live server if running so multi-model generation params apply immediately.
+        if let Some(model_key) = self.server_panel_state.save_selected_model_profile() {
+            let profile = self.server_panel_state.build_selected_model_profile();
+            if let Some(ref mgr) = self.shared_model_manager {
+                let mgr = mgr.clone();
+                let key = model_key.clone();
+                let prof = profile.clone();
+                tokio::spawn(async move {
+                    let mut m = mgr.lock().await;
+                    let resolved = m.resolve_id(&key).unwrap_or(key);
+                    m.set_profile(&resolved, prof);
+                });
+            } else if let Some(ref state) = self.server_state {
+                let host = if state.host == "0.0.0.0" {
+                    "127.0.0.1".to_string()
+                } else {
+                    state.host.clone()
+                };
+                let url = format!(
+                    "http://{}:{}/v1/models/{}/profile",
+                    host, state.port, model_key
+                );
+                let bearer = self.server_panel_state.auth_bearer().map(String::from);
+                tokio::spawn(async move {
+                    let client = reqwest::Client::new();
+                    let mut req = client.put(&url).json(&profile);
+                    if let Some(key) = bearer {
+                        req = req.header("Authorization", format!("Bearer {}", key));
+                    }
+                    let _ = req.send().await;
+                });
+            }
+        }
         cfg
     }
 
@@ -1986,6 +2020,11 @@ impl TuiApp {
             response_format: None,
             grammar: None,
             reasoning_effort: None,
+            min_p: self.config.inference.default_min_p,
+            top_k: self.config.inference.default_top_k,
+            repeat_penalty: self.config.inference.default_repeat_penalty,
+            presence_penalty: None,
+            frequency_penalty: None,
         };
 
         let backend_ref: Option<Box<dyn Backend>> = if let Some(ref b) = self.backend {
@@ -2422,31 +2461,14 @@ impl TuiApp {
 
         let backend_type = self.config.inference.default_backend;
         let hardware = self.hardware.clone();
-        let draft_model_path =
-            self.config.inference.draft_model.as_deref().and_then(|p| {
-                athenas_core::resolve_draft_model_path(p, &self.config.paths.models_dir)
-            });
-        let load_config = ModelLoadConfig {
-            model_path: path.to_string(),
-            gpu_layers: self.config.inference.default_gpu_layers,
-            gpu_runtime: self.config.inference.gpu_runtime,
-            gpu_device: self.config.inference.gpu_device,
-            context_size,
-            batch_size,
-            threads,
-            flash_attention: self.config.inference.flash_attention,
-            use_mmap: true,
-            use_mlock: false,
-            reasoning_enabled: self.config.inference.reasoning_enabled,
-            reasoning_budget: self.config.inference.reasoning_budget,
-            mmproj_path: None,
-            lora_paths: self.config.inference.lora_paths.clone(),
-            parallel_slots: 1,
-            draft_model_path,
-            draft_max_tokens: self.config.inference.draft_max_tokens,
-            draft_min_ctx: self.config.inference.draft_min_ctx,
-            auto_install_deps: self.config.inference.auto_install_deps,
-        };
+        let profile = athenas_core::ModelProfileStore::default_store().load(path);
+        let mut load_config =
+            ModelLoadConfig::from_profile(path.to_string(), &self.config, &profile);
+        load_config.context_size = context_size;
+        load_config.batch_size = batch_size;
+        load_config.ubatch_size = load_config.ubatch_size.min(batch_size).max(1);
+        load_config.threads = threads;
+        load_config.parallel_slots = 1;
 
         let task = tokio::spawn(async move {
             let mut backend =
@@ -2632,6 +2654,8 @@ impl TuiApp {
                             } else {
                                 self.server_panel_state.select_model_prev();
                             }
+                            self.server_panel_state
+                                .load_profile_for_selected_model(&self.config);
                         }
                         ConfigField::UnloadModel => {
                             if forward {
@@ -2667,6 +2691,28 @@ impl TuiApp {
                             } else {
                                 self.server_panel_state
                                     .set_status(format!("Draft model: {} — saved", next));
+                            }
+                        }
+                        ConfigField::KvCacheType => {
+                            let next = self.server_panel_state.cycle_kv_cache_type(forward);
+                            let config = self.sync_config_from_server_panel();
+                            if let Err(e) = self.save_config_async(config).await {
+                                self.server_panel_state
+                                    .set_error(format!("Failed to save config: {}", e));
+                            } else {
+                                self.server_panel_state
+                                    .set_status(format!("KV cache: {} — saved", next));
+                            }
+                        }
+                        ConfigField::SpecMode => {
+                            let next = self.server_panel_state.cycle_spec_mode(forward);
+                            let config = self.sync_config_from_server_panel();
+                            if let Err(e) = self.save_config_async(config).await {
+                                self.server_panel_state
+                                    .set_error(format!("Failed to save config: {}", e));
+                            } else {
+                                self.server_panel_state
+                                    .set_status(format!("Speculative mode: {} — saved", next));
                             }
                         }
                         f if f.is_toggle() => {

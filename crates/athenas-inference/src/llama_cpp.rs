@@ -108,12 +108,149 @@ fn is_decision_model(path: &str, architecture: Option<&str>, name: Option<&str>)
             .is_some_and(mentions_clef)
 }
 
-fn add_batch_args(cmd: &mut tokio::process::Command, batch_size: u32) {
-    // llama.cpp's physical microbatch defaults to 512 when --ubatch-size is
-    // omitted, even if --batch-size is larger. Clef and embeddings reject
-    // any prompt that does not fit in that microbatch.
-    cmd.arg("--batch-size").arg(batch_size.to_string());
-    cmd.arg("--ubatch-size").arg(batch_size.to_string());
+fn add_batch_args(
+    cmd: &mut tokio::process::Command,
+    batch_size: u32,
+    ubatch_size: u32,
+    force_full_ubatch: bool,
+) {
+    // Clef and embeddings reject any prompt that does not fit in the physical
+    // microbatch, so they require --ubatch-size == --batch-size. For normal
+    // generative models, keep --ubatch-size decoupled (and <= batch_size) to
+    // prevent long Vulkan/iGPU command buffers from triggering ErrorDeviceLost.
+    let batch = batch_size.max(1);
+    let ubatch = if force_full_ubatch {
+        batch
+    } else {
+        ubatch_size.max(1).min(batch)
+    };
+    cmd.arg("--batch-size").arg(batch.to_string());
+    cmd.arg("--ubatch-size").arg(ubatch.to_string());
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LlamaServerCaps {
+    supports_load_mode: bool,
+    supports_spec_draft: bool,
+    supports_spec_type: bool,
+    supports_no_mtp: bool,
+    supports_kv_cache_type: bool,
+    supports_slot_save_path: bool,
+    supports_cache_reuse: bool,
+}
+
+impl LlamaServerCaps {
+    fn from_help_text(help_text: &str) -> Self {
+        Self {
+            supports_load_mode: help_text.contains("--load-mode"),
+            supports_spec_draft: help_text.contains("--spec-draft-n-max"),
+            supports_spec_type: help_text.contains("--spec-type"),
+            supports_no_mtp: help_text.contains("--no-mtp"),
+            supports_kv_cache_type: help_text.contains("--cache-type-k")
+                && help_text.contains("--cache-type-v"),
+            supports_slot_save_path: help_text.contains("--slot-save-path"),
+            supports_cache_reuse: help_text.contains("--cache-reuse"),
+        }
+    }
+}
+
+async fn probe_llama_server_caps(server_bin: &str) -> LlamaServerCaps {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CAPS_CACHE: OnceLock<Mutex<HashMap<String, LlamaServerCaps>>> = OnceLock::new();
+    let cache = CAPS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&caps) = guard.get(server_bin) {
+            return caps;
+        }
+    }
+
+    let mut help_cmd = tokio::process::Command::new(server_bin);
+    help_cmd.arg("--help");
+    crate::backend_setup::apply_library_path_env(&mut help_cmd, std::path::Path::new(server_bin));
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        help_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let help_text = help_cmd
+        .output()
+        .await
+        .map(|o| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        })
+        .unwrap_or_default();
+    let caps = LlamaServerCaps::from_help_text(&help_text);
+    if !help_text.is_empty() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(server_bin.to_string(), caps);
+        }
+    }
+    caps
+}
+
+/// Detect fatal GPU context resets (e.g. AMD RADV/Vulkan `ErrorDeviceLost`)
+/// where llama-server stays alive on `/health` but fails every subsequent decode.
+fn is_gpu_device_lost_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("errordevicelost")
+        || lower.contains("device lost")
+        || lower.contains("vk::queue::submit")
+        || lower.contains("cuda_error_launch_failed")
+        || lower.contains("hiperrorillegaladdress")
+}
+
+#[derive(Debug, Clone)]
+struct SamplerDefaults {
+    temperature: f32,
+    top_p: f32,
+    min_p: Option<f32>,
+    top_k: Option<u32>,
+    repeat_penalty: Option<f32>,
+    max_tokens: u32,
+}
+
+impl Default for SamplerDefaults {
+    fn default() -> Self {
+        Self {
+            temperature: 0.7,
+            top_p: 0.9,
+            min_p: None,
+            top_k: None,
+            repeat_penalty: None,
+            max_tokens: 2048,
+        }
+    }
+}
+
+fn apply_sampler_params(
+    body: &mut serde_json::Value,
+    request: &ChatRequest,
+    defaults: &SamplerDefaults,
+) {
+    body["temperature"] = serde_json::json!(request.temperature.unwrap_or(defaults.temperature));
+    body["top_p"] = serde_json::json!(request.top_p.unwrap_or(defaults.top_p));
+    body["max_tokens"] = serde_json::json!(request.max_tokens.unwrap_or(defaults.max_tokens));
+    if let Some(min_p) = request.min_p.or(defaults.min_p) {
+        body["min_p"] = serde_json::json!(min_p);
+    }
+    if let Some(top_k) = request.top_k.or(defaults.top_k) {
+        body["top_k"] = serde_json::json!(top_k);
+    }
+    if let Some(rp) = request.repeat_penalty.or(defaults.repeat_penalty) {
+        body["repeat_penalty"] = serde_json::json!(rp);
+    }
+    if let Some(pp) = request.presence_penalty {
+        body["presence_penalty"] = serde_json::json!(pp);
+    }
+    if let Some(fp) = request.frequency_penalty {
+        body["frequency_penalty"] = serde_json::json!(fp);
+    }
 }
 
 /// llama.cpp backend — uses llama.cpp server subprocess for inference
@@ -141,6 +278,8 @@ pub struct LlamaCppBackend {
     tried_install_vulkan: bool,
     /// Whether reasoning/thinking mode is enabled (from config)
     reasoning_enabled: bool,
+    /// Per-model generation sampler defaults (used when request omits them)
+    sampler_defaults: SamplerDefaults,
     /// Active speculative-decoding draft model filename, if loaded
     active_draft_model: Option<String>,
     /// True on the primary instance that owns the watchdog; false on boxed_clone()
@@ -182,6 +321,7 @@ impl LlamaCppBackend {
             tried_install_libgomp: false,
             tried_install_vulkan: false,
             reasoning_enabled: true,
+            sampler_defaults: SamplerDefaults::default(),
             active_draft_model: None,
             owns_watchdog: true,
             watchdog_handle: None,
@@ -276,8 +416,16 @@ impl LlamaCppBackend {
 
         self.server_port = find_free_port();
 
-        // Store reasoning config for use in chat requests
+        // Store reasoning & per-model generation defaults for chat requests
         self.reasoning_enabled = config.reasoning_enabled;
+        self.sampler_defaults = SamplerDefaults {
+            temperature: config.default_temperature,
+            top_p: config.default_top_p,
+            min_p: config.default_min_p,
+            top_k: config.default_top_k,
+            repeat_penalty: config.default_repeat_penalty,
+            max_tokens: config.default_max_tokens,
+        };
 
         let mut cmd = tokio::process::Command::new(&server_bin);
 
@@ -384,11 +532,10 @@ impl LlamaCppBackend {
             .arg("127.0.0.1")
             .arg("--parallel")
             .arg(config.parallel_slots.to_string())
-            // Server read/write timeout — closes idle connections after 60s.
-            // This does NOT cancel in-flight inference (llama_decode can't be
-            // interrupted), but it frees up slots from clients that disconnected.
+            // Server read/write timeout — allow large coding-agent prompt evals
+            // (10k-30k tokens on iGPU) without dropping the connection.
             .arg("--timeout")
-            .arg("60")
+            .arg("600")
             // Enterprise performance flags
             .arg("--cont-batching")
             .arg("--cache-prompt")
@@ -396,7 +543,12 @@ impl LlamaCppBackend {
             .arg("--jinja")
             .arg("--metrics");
 
-        add_batch_args(&mut cmd, config.batch_size);
+        add_batch_args(
+            &mut cmd,
+            config.batch_size,
+            config.ubatch_size,
+            self.embedding_mode || self.decision_mode,
+        );
 
         if self.embedding_mode {
             cmd.arg("--embeddings");
@@ -435,39 +587,47 @@ impl LlamaCppBackend {
             cmd.arg("--flash-attn").arg("on");
         }
 
-        // Several flags changed across llama.cpp versions: old binaries
-        // accept --mmap/--no-mmap/--mlock and --draft-*/--draft-min-ctx;
-        // newer ones replaced them with --load-mode and --spec-draft-*.
-        // Probe --help once to pick the right syntax.
-        let mut help_cmd = tokio::process::Command::new(&server_bin);
-        help_cmd.arg("--help");
-        crate::backend_setup::apply_library_path_env(
-            &mut help_cmd,
-            std::path::Path::new(&server_bin),
-        );
-        #[cfg(windows)]
+        // Several flags changed across llama.cpp versions; probe --help once
+        // per binary path (cached) to pick the right syntax and capabilities.
+        let caps = probe_llama_server_caps(&server_bin).await;
+        let supports_load_mode = caps.supports_load_mode;
+        let supports_spec_draft = caps.supports_spec_draft;
+
+        // Quantized KV cache (--cache-type-k / --cache-type-v) cuts KV memory
+        // and memory bandwidth pressure in half (q8_0) or 4x (q4_0). Requires
+        // Flash Attention to be enabled.
+        if config.flash_attention
+            && caps.supports_kv_cache_type
+            && config.kv_cache_type != athenas_core::KvCacheType::F16
         {
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            help_cmd.creation_flags(CREATE_NO_WINDOW);
+            let kv_arg = config.kv_cache_type.as_llama_arg();
+            info!("KV cache quantization enabled: {}", kv_arg);
+            cmd.arg("--cache-type-k")
+                .arg(kv_arg)
+                .arg("--cache-type-v")
+                .arg(kv_arg);
         }
-        let help_text = help_cmd
-            .output()
-            .await
-            .map(|o| {
-                format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                )
-            })
-            .unwrap_or_default();
-        let supports_load_mode = help_text.contains("--load-mode");
-        let supports_spec_draft = help_text.contains("--spec-draft-n-max");
+
+        // Prompt prefix cache on disk + automatic KV chunk reuse.
+        if config.prompt_cache_enabled && !self.embedding_mode && !self.decision_mode {
+            if caps.supports_slot_save_path {
+                if let Some(ref slot_dir) = config.slot_save_path {
+                    if std::fs::create_dir_all(slot_dir).is_ok() {
+                        info!("Prompt slot cache directory: {}", slot_dir);
+                        cmd.arg("--slot-save-path").arg(slot_dir);
+                    }
+                }
+            }
+            if caps.supports_cache_reuse {
+                cmd.arg("--cache-reuse").arg("256");
+            }
+        }
+
         // MTP/nextn: qwen3next/qwen35 GGUFs declare nextn_predict_layers
         // without writing the MTP tensors (llama.cpp #26916/#24737), and
         // builds that auto-load MTP reject them in check_tensor_dims.
         // Athenas doesn't use MTP — disable it when the flag exists.
-        if help_text.contains("--no-mtp") {
+        if caps.supports_no_mtp {
             cmd.arg("--no-mtp");
         }
 
@@ -553,6 +713,11 @@ impl LlamaCppBackend {
                     "Draft model path '{}' not found — speculative decoding disabled",
                     draft_path
                 );
+            }
+        } else if !self.embedding_mode && !self.decision_mode && caps.supports_spec_type {
+            if let Some(spec_arg) = config.spec_mode.as_llama_arg() {
+                info!("Model-free speculative decoding enabled: {}", spec_arg);
+                cmd.arg("--spec-type").arg(spec_arg);
             }
         }
 
@@ -1207,12 +1372,10 @@ impl Backend for LlamaCppBackend {
         let mut body = serde_json::json!({
             "model": self.model_name,
             "messages": messages,
-            "temperature": request.temperature.unwrap_or(0.7),
-            "top_p": request.top_p.unwrap_or(0.9),
-            "max_tokens": request.max_tokens.unwrap_or(2048),
             "stream": false,
             "stop": request.stop.as_deref().unwrap_or(&[]),
         });
+        apply_sampler_params(&mut body, &request, &self.sampler_defaults);
         apply_reasoning_overrides(
             &mut body,
             self.reasoning_enabled,
@@ -1257,6 +1420,14 @@ impl Backend for LlamaCppBackend {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             error!("llama-server returned {} for chat: {}", status, text);
+            if is_gpu_device_lost_error(&text) {
+                self.unresponsive
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err(AthenasError::Backend(format!(
+                    "GPU device lost (ErrorDeviceLost) — llama-server needs restart (try lowering UBatch Size): {}",
+                    text
+                )));
+            }
             return Err(AthenasError::Backend(format!(
                 "llama-server returned {}: {}",
                 status, text
@@ -1392,14 +1563,12 @@ impl Backend for LlamaCppBackend {
         let mut body = serde_json::json!({
             "model": self.model_name,
             "messages": messages,
-            "temperature": request.temperature.unwrap_or(0.7),
-            "top_p": request.top_p.unwrap_or(0.9),
-            "max_tokens": request.max_tokens.unwrap_or(2048),
             "stream": true,
             "stream_options": {"include_usage": true},
             "timings_per_token": true,
             "stop": request.stop.as_deref().unwrap_or(&[]),
         });
+        apply_sampler_params(&mut body, &request, &self.sampler_defaults);
         apply_reasoning_overrides(
             &mut body,
             self.reasoning_enabled,
@@ -1443,6 +1612,14 @@ impl Backend for LlamaCppBackend {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             error!("llama-server returned {} for stream: {}", status, text);
+            if is_gpu_device_lost_error(&text) {
+                self.unresponsive
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err(AthenasError::Backend(format!(
+                    "GPU device lost (ErrorDeviceLost) — llama-server needs restart (try lowering UBatch Size): {}",
+                    text
+                )));
+            }
             return Err(AthenasError::Backend(format!(
                 "llama-server returned {}: {}",
                 status, text
@@ -1527,6 +1704,19 @@ impl Backend for LlamaCppBackend {
                 }
 
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
+                    // Check for mid-stream server error (e.g. ErrorDeviceLost)
+                    if let Some(err_obj) = json.get("error") {
+                        let err_msg = err_obj
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                            .unwrap_or_else(|| err_obj.to_string());
+                        if is_gpu_device_lost_error(&err_msg) {
+                            self.unresponsive
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        return Err(AthenasError::Backend(err_msg));
+                    }
                     let choices = json.get("choices").and_then(|c| c.get(0));
                     let delta = choices.and_then(|c| c.get("delta"));
 
@@ -1628,6 +1818,7 @@ impl Backend for LlamaCppBackend {
                                 }),
                                 tool_calls_delta: Some(tool_calls.clone()),
                                 finish_reason: None,
+                                error: None,
                             })
                             .await
                             .is_err()
@@ -1682,6 +1873,7 @@ impl Backend for LlamaCppBackend {
                                     }),
                                     tool_calls_delta: None,
                                     finish_reason: Some(reason.to_string()),
+                                    error: None,
                                 })
                                 .await;
                             return Ok(());
@@ -2085,6 +2277,10 @@ impl Backend for LlamaCppBackend {
         }
     }
 
+    fn needs_recovery(&self) -> bool {
+        self.unresponsive.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn boxed_clone(&self) -> Box<dyn Backend> {
         Box::new(LlamaCppBackend {
             hardware: self.hardware.clone(),
@@ -2103,6 +2299,7 @@ impl Backend for LlamaCppBackend {
             tried_install_libgomp: self.tried_install_libgomp,
             tried_install_vulkan: self.tried_install_vulkan,
             reasoning_enabled: self.reasoning_enabled,
+            sampler_defaults: self.sampler_defaults.clone(),
             active_draft_model: self.active_draft_model.clone(),
             owns_watchdog: false,
             watchdog_handle: None, // Watchdog is not cloned
@@ -2488,7 +2685,7 @@ mod tests {
     #[test]
     fn embedding_mode_sets_logical_and_physical_batch_size() {
         let mut command = tokio::process::Command::new("llama-server");
-        add_batch_args(&mut command, 2048);
+        add_batch_args(&mut command, 2048, 256, true);
         let args: Vec<_> = command
             .as_std()
             .get_args()
@@ -2499,16 +2696,40 @@ mod tests {
     }
 
     #[test]
-    fn text_mode_sets_physical_batch_size() {
+    fn text_mode_decouples_physical_ubatch_size() {
         let mut command = tokio::process::Command::new("llama-server");
-        add_batch_args(&mut command, 2048);
+        add_batch_args(&mut command, 2048, 512, false);
         let args: Vec<_> = command
             .as_std()
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
 
-        assert_eq!(args, ["--batch-size", "2048", "--ubatch-size", "2048"]);
+        assert_eq!(args, ["--batch-size", "2048", "--ubatch-size", "512"]);
+    }
+
+    #[test]
+    fn gpu_device_lost_and_sampler_defaults_work() {
+        assert!(is_gpu_device_lost_error(
+            "decode() failed: vk::Queue::submit: ErrorDeviceLost"
+        ));
+        assert!(!is_gpu_device_lost_error("context length exceeded"));
+
+        let defaults = SamplerDefaults {
+            temperature: 0.3,
+            top_p: 0.85,
+            min_p: Some(0.05),
+            top_k: Some(40),
+            repeat_penalty: Some(1.1),
+            max_tokens: 4096,
+        };
+        let req = ChatRequest::default();
+        let mut body = serde_json::json!({});
+        apply_sampler_params(&mut body, &req, &defaults);
+        assert_eq!(body["max_tokens"], 4096);
+        assert!((body["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-5);
+        assert!((body["min_p"].as_f64().unwrap() - 0.05).abs() < 1e-5);
+        assert_eq!(body["top_k"], 40);
     }
 
     #[test]

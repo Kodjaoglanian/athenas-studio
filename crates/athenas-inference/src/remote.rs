@@ -297,6 +297,7 @@ impl Backend for RemoteBackend {
                                     stats,
                                     tool_calls_delta: None,
                                     finish_reason: Some(reason.to_string()),
+                                    error: None,
                                 })
                                 .await;
                             return Ok(());

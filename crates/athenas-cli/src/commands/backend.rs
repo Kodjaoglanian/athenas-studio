@@ -121,26 +121,12 @@ pub async fn benchmark(model: Option<String>) -> Result<()> {
 
     let load_start = Instant::now();
     backend
-        .load_model(ModelLoadConfig {
-            model_path: model_path.clone(),
-            gpu_layers: config.inference.default_gpu_layers,
-            gpu_runtime: config.inference.gpu_runtime,
-            gpu_device: config.inference.gpu_device,
-            context_size: config.inference.default_context_size,
-            batch_size: config.inference.default_batch_size,
-            threads: config.inference.default_threads,
-            flash_attention: config.inference.flash_attention,
-            use_mmap: true,
-            use_mlock: false,
-            reasoning_enabled: config.inference.reasoning_enabled,
-            reasoning_budget: config.inference.reasoning_budget,
-            mmproj_path: None,
-            lora_paths: Vec::new(),
-            parallel_slots: 1,
-            draft_model_path: None,
-            draft_max_tokens: 4,
-            draft_min_ctx: 512,
-            auto_install_deps: config.inference.auto_install_deps,
+        .load_model({
+            let profile = athenas_core::ModelProfileStore::default_store().load(&model_path);
+            let mut lc = ModelLoadConfig::from_profile(model_path.clone(), &config, &profile);
+            lc.parallel_slots = 1;
+            lc.draft_model_path = None;
+            lc
         })
         .await?;
     let load_time = load_start.elapsed();
@@ -185,6 +171,7 @@ pub async fn benchmark(model: Option<String>) -> Result<()> {
             response_format: None,
             grammar: None,
             reasoning_effort: None,
+            ..Default::default()
         };
 
         let start = Instant::now();

@@ -4,8 +4,8 @@ use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore};
 use tracing::info;
 
-use athenas_core::{AppConfig, Result};
-use athenas_inference::Backend;
+use athenas_core::{AppConfig, ModelProfile, Result};
+use athenas_inference::{Backend, ModelLoadConfig};
 
 use crate::api_keys::{ApiKeyManager, SharedApiKeyManager};
 use crate::audit_log::{AuditLogger, SharedAuditLogger};
@@ -35,6 +35,22 @@ pub struct ApiServer {
 
 impl ApiServer {
     pub fn new(config: AppConfig, backend: Box<dyn Backend>) -> Self {
+        let model_manager = Arc::new(Mutex::new(ModelManager::with_default(backend)));
+        Self::with_model_manager(config, model_manager)
+    }
+
+    pub fn new_with_load_config(
+        config: AppConfig,
+        backend: Box<dyn Backend>,
+        load_config: ModelLoadConfig,
+        profile: ModelProfile,
+    ) -> Self {
+        let mut mgr = ModelManager::new();
+        mgr.add_with_config(backend, Some(load_config), profile);
+        Self::with_model_manager(config, Arc::new(Mutex::new(mgr)))
+    }
+
+    fn with_model_manager(config: AppConfig, model_manager: SharedModelManager) -> Self {
         let metrics = Arc::new(Metrics::new());
         let semaphore = Arc::new(Semaphore::new(
             config.server.max_concurrent_requests as usize,
@@ -44,8 +60,6 @@ impl ApiServer {
             config.server.rate_limit_per_second,
             config.server.trust_proxy_headers,
         ));
-
-        let model_manager = Arc::new(Mutex::new(ModelManager::with_default(backend)));
         let session_manager = Arc::new(Mutex::new(SessionManager::new(100, 4)));
 
         Self {

@@ -123,29 +123,20 @@ pub async fn run(
     }
 
     let effective_gpu_layers = gpu_layers.unwrap_or(config.inference.default_gpu_layers);
+    let profile = athenas_core::ModelProfileStore::default_store().load(&model_path);
+    let mut load_config = ModelLoadConfig::from_profile(model_path, &config, &profile);
+    load_config.gpu_layers = effective_gpu_layers;
+    load_config.gpu_runtime = effective_gpu_runtime;
+    load_config.gpu_device = effective_gpu_device;
+    load_config.context_size = effective_context_size;
+    load_config.batch_size = effective_batch_size;
+    load_config.ubatch_size = load_config.ubatch_size.min(effective_batch_size).max(1);
+    load_config.threads = effective_threads;
+    if draft_model_path.is_some() {
+        load_config.draft_model_path = draft_model_path;
+    }
 
-    let load_config = ModelLoadConfig {
-        model_path,
-        gpu_layers: effective_gpu_layers,
-        gpu_runtime: effective_gpu_runtime,
-        gpu_device: effective_gpu_device,
-        context_size: effective_context_size,
-        batch_size: effective_batch_size,
-        threads: effective_threads,
-        flash_attention: config.inference.flash_attention,
-        use_mmap: true,
-        use_mlock: false,
-        reasoning_enabled: config.inference.reasoning_enabled,
-        reasoning_budget: config.inference.reasoning_budget,
-        mmproj_path: None,
-        lora_paths: config.inference.lora_paths.clone(),
-        parallel_slots: config.inference.parallel_slots,
-        draft_model_path,
-        draft_max_tokens: config.inference.draft_max_tokens,
-        draft_min_ctx: config.inference.draft_min_ctx,
-        auto_install_deps: config.inference.auto_install_deps,
-    };
-
+    let initial_load_config = load_config.clone();
     backend.load_model(load_config).await?;
     println!("Model loaded with backend: {}", backend.name());
 
@@ -168,7 +159,7 @@ pub async fn run(
     let backend_name = backend.name().to_string();
     print_startup_banner(&config, host, port, &hardware, &model, &backend_name);
 
-    let mut server = ApiServer::new(config, backend)
+    let mut server = ApiServer::new_with_load_config(config, backend, initial_load_config, profile)
         .with_api_key_manager(api_key_mgr)
         .with_model_router(model_router)
         .with_audit_logger(audit_logger);

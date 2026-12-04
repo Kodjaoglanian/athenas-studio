@@ -343,6 +343,12 @@ pub fn create_router(
         .route("/v1/models/load", post(load_model_endpoint))
         .route("/v1/models/unload", post(unload_model_endpoint))
         .route("/v1/models/default", post(set_default_model_endpoint))
+        .route(
+            "/v1/models/:id/profile",
+            get(get_model_profile_endpoint)
+                .put(update_model_profile_endpoint)
+                .delete(delete_model_profile_endpoint),
+        )
         // Session management endpoints
         .route("/v1/sessions", post(create_session).get(list_sessions))
         .route("/v1/sessions/:id", get(get_session).delete(delete_session))
@@ -824,6 +830,11 @@ struct ChatCompletionRequest {
     grammar: Option<String>,
     /// Optional per-request reasoning effort ("none", "minimal", "low", "medium", "high")
     reasoning_effort: Option<String>,
+    min_p: Option<f32>,
+    top_k: Option<u32>,
+    repeat_penalty: Option<f32>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
 }
 
 fn default_true() -> bool {
@@ -1088,6 +1099,11 @@ async fn chat_completions(
         response_format: req.response_format.clone(),
         grammar: req.grammar.clone(),
         reasoning_effort: req.reasoning_effort.clone(),
+        min_p: req.min_p,
+        top_k: req.top_k,
+        repeat_penalty: req.repeat_penalty,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
     };
 
     let model_id = chat_req.model.clone();
@@ -1170,6 +1186,19 @@ async fn chat_completions(
         }
     };
     // model_manager lock is now released — inference below runs lock-free.
+    let backend = maybe_recover_backend(&state, &resolved_model_id, backend).await;
+
+    // Apply per-model profile defaults (hot-editable temperature, top_p, min_p,
+    // repeat_penalty, max_tokens, system_prompt) for any omitted request fields.
+    let mut chat_req = chat_req;
+    {
+        let profile = {
+            let mgr = state.model_manager.lock().await;
+            mgr.get_profile(&resolved_model_id)
+        };
+        let eff = profile.resolve(&state.inference_defaults);
+        apply_model_profile_to_chat_request(&mut chat_req, &eff);
+    }
 
     let public_model = public_model_name(
         &model_id,
@@ -1204,8 +1233,16 @@ async fn chat_completions(
         // Spawn the inference on the resolved backend Arc — no manager lock is
         // held while streaming, so other requests are never blocked.
         tokio::spawn(async move {
+            let tx_err = tx.clone();
             if let Err(e) = backend.chat_stream(chat_req, tx).await {
                 tracing::error!("Stream error: {}", e);
+                let _ = tx_err
+                    .send(StreamChunk {
+                        done: true,
+                        error: Some(e.to_string()),
+                        ..Default::default()
+                    })
+                    .await;
             }
         });
 
@@ -1216,6 +1253,19 @@ async fn chat_completions(
             let mut full_text = String::new();
             let mut first_chunk = true;
             while let Some(chunk) = rx.recv().await {
+                if let Some(ref err_msg) = chunk.error {
+                    let err_json = serde_json::json!({
+                        "error": {
+                            "message": err_msg,
+                            "type": "server_error",
+                        }
+                    });
+                    yield Ok::<Event, std::convert::Infallible>(
+                        Event::default().data(err_json.to_string())
+                    );
+                    yield Ok(Event::default().data("[DONE]"));
+                    break;
+                }
                 if chunk.done {
                     if let Some(stats) = &chunk.stats {
                         metrics.record_tokens(&model_name, stats.tokens_prompt, stats.tokens_generated);
@@ -1686,6 +1736,26 @@ async fn completions(
         }
     };
     // model_manager lock is now released — inference below runs lock-free.
+    let backend = maybe_recover_backend(&state, &resolved_model_id, backend).await;
+
+    // Apply per-model profile defaults to omitted completion fields.
+    let mut comp_req = comp_req;
+    {
+        let profile = {
+            let mgr = state.model_manager.lock().await;
+            mgr.get_profile(&resolved_model_id)
+        };
+        let eff = profile.resolve(&state.inference_defaults);
+        if comp_req.temperature.is_none() {
+            comp_req.temperature = Some(eff.temperature);
+        }
+        if comp_req.top_p.is_none() {
+            comp_req.top_p = Some(eff.top_p);
+        }
+        if comp_req.max_tokens.is_none() {
+            comp_req.max_tokens = Some(eff.max_tokens);
+        }
+    }
 
     let public_model = public_model_name(
         &model_id,
@@ -2365,45 +2435,55 @@ async fn load_model_endpoint(
             }
         };
 
-    let draft_model_path = match inference.draft_model.clone() {
-        Some(raw) => tokio::task::spawn_blocking(move || {
-            let models_dir = athenas_core::AppConfig::load()
-                .map(|c| c.paths.models_dir)
-                .unwrap_or_default();
-            athenas_core::resolve_draft_model_path(&raw, &models_dir)
+    let (app_config, saved_profile) = {
+        let model_path_clone = req.model_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let cfg = athenas_core::AppConfig::load().unwrap_or_default();
+            let prof = athenas_core::ModelProfileStore::default_store().load(&model_path_clone);
+            (cfg, prof)
         })
         .await
-        .ok()
-        .flatten(),
-        None => None,
+        .unwrap_or_else(|_| {
+            (
+                athenas_core::AppConfig::default(),
+                athenas_core::ModelProfile::default(),
+            )
+        })
     };
 
-    let load_config = ModelLoadConfig {
-        model_path: req.model_path.clone(),
-        gpu_layers: req.gpu_layers.unwrap_or(inference.default_gpu_layers),
-        gpu_runtime: inference.gpu_runtime,
-        gpu_device: inference.gpu_device,
-        context_size,
-        batch_size,
-        threads: req.threads.unwrap_or(inference.default_threads),
-        flash_attention: req.flash_attention.unwrap_or(inference.flash_attention),
-        use_mmap: true,
-        use_mlock: false,
-        reasoning_enabled: req.reasoning_enabled.unwrap_or(inference.reasoning_enabled),
-        reasoning_budget: req.reasoning_budget.unwrap_or(inference.reasoning_budget),
-        mmproj_path: req.mmproj_path,
-        lora_paths: if req.lora_paths.is_empty() {
-            inference.lora_paths.clone()
-        } else {
-            req.lora_paths.clone()
-        },
-        parallel_slots: req.parallel_slots.unwrap_or(inference.parallel_slots),
-        draft_model_path,
-        draft_max_tokens: inference.draft_max_tokens,
-        draft_min_ctx: inference.draft_min_ctx,
-        auto_install_deps: state.auto_install_deps,
-    };
+    let mut load_config =
+        ModelLoadConfig::from_profile(req.model_path.clone(), &app_config, &saved_profile);
+    // Apply any explicit per-request overrides from POST /v1/models/load
+    if let Some(gl) = req.gpu_layers {
+        load_config.gpu_layers = gl;
+    }
+    load_config.context_size = context_size;
+    load_config.batch_size = batch_size;
+    load_config.ubatch_size = load_config.ubatch_size.min(batch_size).max(1);
+    if let Some(t) = req.threads {
+        load_config.threads = t;
+    }
+    if let Some(fa) = req.flash_attention {
+        load_config.flash_attention = fa;
+    }
+    if let Some(re) = req.reasoning_enabled {
+        load_config.reasoning_enabled = re;
+    }
+    if let Some(rb) = req.reasoning_budget {
+        load_config.reasoning_budget = rb;
+    }
+    if req.mmproj_path.is_some() {
+        load_config.mmproj_path = req.mmproj_path;
+    }
+    if !req.lora_paths.is_empty() {
+        load_config.lora_paths = req.lora_paths.clone();
+    }
+    if let Some(ps) = req.parallel_slots {
+        load_config.parallel_slots = ps;
+    }
+    load_config.auto_install_deps = state.auto_install_deps;
 
+    let stored_load_config = load_config.clone();
     if let Err(e) = backend.load_model(load_config).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2420,7 +2500,7 @@ async fn load_model_endpoint(
     let backend_name = backend.name().to_string();
 
     let mut mgr = state.model_manager.lock().await;
-    let model_id = mgr.add(backend);
+    let model_id = mgr.add_with_config(backend, Some(stored_load_config), saved_profile);
 
     if req.set_default.unwrap_or(true) {
         let _ = mgr.set_default(&model_id);
@@ -3213,6 +3293,11 @@ async fn responses(
         response_format: req.response_format.clone(),
         grammar: req.grammar.clone(),
         reasoning_effort: None,
+        min_p: None,
+        top_k: None,
+        repeat_penalty: None,
+        presence_penalty: None,
+        frequency_penalty: None,
     };
 
     let model_id = chat_req.model.clone();
@@ -3249,6 +3334,17 @@ async fn responses(
         }
     };
 
+    let backend = maybe_recover_backend(&state, &resolved_model_id, backend).await;
+    let mut chat_req = chat_req;
+    {
+        let profile = {
+            let mgr = state.model_manager.lock().await;
+            mgr.get_profile(&resolved_model_id)
+        };
+        let eff = profile.resolve(&state.inference_defaults);
+        apply_model_profile_to_chat_request(&mut chat_req, &eff);
+    }
+
     let public_model = public_model_name(
         &model_id,
         &resolved_model_id,
@@ -3266,8 +3362,16 @@ async fn responses(
         let auth_key_id_clone = auth_key_id.clone();
 
         tokio::spawn(async move {
+            let tx_err = tx.clone();
             if let Err(e) = backend.chat_stream(chat_req, tx).await {
                 tracing::error!("Stream error: {}", e);
+                let _ = tx_err
+                    .send(StreamChunk {
+                        done: true,
+                        error: Some(e.to_string()),
+                        ..Default::default()
+                    })
+                    .await;
             }
         });
 
@@ -3277,6 +3381,19 @@ async fn responses(
             let mut rx = rx;
             let mut full_text = String::new();
             while let Some(chunk) = rx.recv().await {
+                if let Some(ref err_msg) = chunk.error {
+                    let err_json = serde_json::json!({
+                        "error": {
+                            "message": err_msg,
+                            "type": "server_error",
+                        }
+                    });
+                    yield Ok::<Event, std::convert::Infallible>(
+                        Event::default().data(err_json.to_string())
+                    );
+                    yield Ok(Event::default().data("[DONE]"));
+                    break;
+                }
                 if chunk.done {
                     if let Some(stats) = &chunk.stats {
                         metrics.record_tokens(&model_name, stats.tokens_prompt, stats.tokens_generated);
@@ -4628,6 +4745,264 @@ async fn cache_clear(
     }
 }
 
+/// Transparently restart a model backend when it entered a fatal runtime state
+/// (e.g. Vulkan `ErrorDeviceLost`). Halves `ubatch_size` (down to 256) on retry
+/// so the GPU command buffer stays below kernel lockup timeouts.
+async fn maybe_recover_backend(
+    state: &AppState,
+    model_id: &str,
+    backend: Arc<dyn Backend>,
+) -> Arc<dyn Backend> {
+    if !backend.needs_recovery() {
+        return backend;
+    }
+    let stored_cfg = {
+        let mgr = state.model_manager.lock().await;
+        mgr.get_load_config(model_id)
+    };
+    let Some(mut cfg) = stored_cfg else {
+        tracing::warn!(
+            "Model '{}' needs recovery but has no stored load_config — keeping current backend",
+            model_id
+        );
+        return backend;
+    };
+
+    if cfg.ubatch_size > 256 {
+        cfg.ubatch_size = (cfg.ubatch_size / 2).max(256);
+    }
+    tracing::warn!(
+        "Auto-recovering model '{}' after GPU/backend failure (ubatch_size={})...",
+        model_id,
+        cfg.ubatch_size
+    );
+
+    let Ok(hardware) = tokio::task::spawn_blocking(athenas_core::HardwareDetector::detect)
+        .await
+        .map_err(|_| ())
+        .and_then(|r| r.map_err(|_| ()))
+    else {
+        return backend;
+    };
+    let Ok(mut fresh) = BackendFactory::create_for_model(
+        athenas_core::BackendType::Auto,
+        &hardware,
+        &cfg.model_path,
+    ) else {
+        return backend;
+    };
+
+    let cfg_clone = cfg.clone();
+    if let Err(e) = fresh.load_model(cfg).await {
+        tracing::error!("Auto-recovery of '{}' failed: {}", model_id, e);
+        return backend;
+    }
+
+    let mut mgr = state.model_manager.lock().await;
+    mgr.replace_backend(model_id, fresh, cfg_clone);
+    mgr.get(Some(model_id)).unwrap_or(backend)
+}
+
+/// Apply per-model effective profile defaults to any omitted request fields.
+fn apply_model_profile_to_chat_request(
+    req: &mut ChatRequest,
+    eff: &athenas_core::EffectiveModelProfile,
+) {
+    if req.temperature.is_none() {
+        req.temperature = Some(eff.temperature);
+    }
+    if req.top_p.is_none() {
+        req.top_p = Some(eff.top_p);
+    }
+    if req.min_p.is_none() {
+        req.min_p = eff.min_p;
+    }
+    if req.top_k.is_none() {
+        req.top_k = eff.top_k;
+    }
+    if req.repeat_penalty.is_none() {
+        req.repeat_penalty = eff.repeat_penalty;
+    }
+    if req.presence_penalty.is_none() {
+        req.presence_penalty = eff.presence_penalty;
+    }
+    if req.frequency_penalty.is_none() {
+        req.frequency_penalty = eff.frequency_penalty;
+    }
+    if req.max_tokens.is_none() {
+        req.max_tokens = Some(eff.max_tokens);
+    }
+    if let Some(ref sys) = eff.system_prompt {
+        if !sys.trim().is_empty()
+            && !req
+                .messages
+                .iter()
+                .any(|m| matches!(m.role, athenas_inference::Role::System))
+        {
+            req.messages.insert(0, ChatMessage::system(sys.clone()));
+        }
+    }
+}
+
+#[tracing::instrument(skip_all, fields(endpoint = "GET /v1/models/:id/profile"))]
+async fn get_model_profile_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let client_ip = client_ip_from_req(&headers, &state, &addr);
+    if !check_auth_any(&headers, &state, client_ip).await {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "Invalid or missing API key",
+        );
+    }
+    let resolved_id = {
+        let mgr = state.model_manager.lock().await;
+        mgr.resolve_id(&id).unwrap_or_else(|| id.clone())
+    };
+    let profile = {
+        let mgr = state.model_manager.lock().await;
+        mgr.get_profile(&resolved_id)
+    };
+    let effective = profile.resolve(&state.inference_defaults);
+    Json(serde_json::json!({
+        "model_id": resolved_id,
+        "profile": profile,
+        "effective": effective,
+    }))
+    .into_response()
+}
+
+#[tracing::instrument(skip_all, fields(endpoint = "PUT /v1/models/:id/profile"))]
+async fn update_model_profile_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(patch): Json<athenas_core::ModelProfile>,
+) -> Response {
+    let client_ip = client_ip_from_req(&headers, &state, &addr);
+    match check_auth_for_key_mgmt(&headers, &state, client_ip).await {
+        AdminAuthResult::Allowed => {}
+        AdminAuthResult::Unauthorized => {
+            return api_error(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "Invalid or missing API key",
+            );
+        }
+        AdminAuthResult::Forbidden => {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "Admin privileges required to update model profiles",
+            );
+        }
+    }
+
+    let reload_required = patch.context_size.is_some()
+        || patch.batch_size.is_some()
+        || patch.ubatch_size.is_some()
+        || patch.gpu_layers.is_some()
+        || patch.flash_attention.is_some()
+        || patch.kv_cache_type.is_some()
+        || patch.parallel_slots.is_some()
+        || patch.reasoning_enabled.is_some()
+        || patch.reasoning_budget.is_some()
+        || patch.draft_model.is_some()
+        || patch.draft_max_tokens.is_some()
+        || patch.spec_mode.is_some()
+        || patch.prompt_cache_enabled.is_some();
+
+    let resolved_id = {
+        let mgr = state.model_manager.lock().await;
+        mgr.resolve_id(&id).unwrap_or_else(|| id.clone())
+    };
+
+    let mut profile = {
+        let mgr = state.model_manager.lock().await;
+        mgr.get_profile(&resolved_id)
+    };
+    profile.merge_patch(patch);
+
+    let id_for_save = resolved_id.clone();
+    let prof_for_save = profile.clone();
+    let save_res = tokio::task::spawn_blocking(move || {
+        athenas_core::ModelProfileStore::default_store().save(&id_for_save, &prof_for_save)
+    })
+    .await;
+    if let Ok(Err(e)) = save_res {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            format!("Failed to persist model profile: {e}"),
+        );
+    }
+
+    {
+        let mut mgr = state.model_manager.lock().await;
+        mgr.set_profile(&resolved_id, profile.clone());
+    }
+
+    let effective = profile.resolve(&state.inference_defaults);
+    Json(serde_json::json!({
+        "model_id": resolved_id,
+        "profile": profile,
+        "effective": effective,
+        "reload_required": reload_required,
+    }))
+    .into_response()
+}
+
+#[tracing::instrument(skip_all, fields(endpoint = "DELETE /v1/models/:id/profile"))]
+async fn delete_model_profile_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let client_ip = client_ip_from_req(&headers, &state, &addr);
+    match check_auth_for_key_mgmt(&headers, &state, client_ip).await {
+        AdminAuthResult::Allowed => {}
+        AdminAuthResult::Unauthorized => {
+            return api_error(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "Invalid or missing API key",
+            );
+        }
+        AdminAuthResult::Forbidden => {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "Admin privileges required to delete model profiles",
+            );
+        }
+    }
+
+    let resolved_id = {
+        let mgr = state.model_manager.lock().await;
+        mgr.resolve_id(&id).unwrap_or_else(|| id.clone())
+    };
+    let id_for_del = resolved_id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        athenas_core::ModelProfileStore::default_store().delete(&id_for_del)
+    })
+    .await;
+    {
+        let mut mgr = state.model_manager.lock().await;
+        mgr.set_profile(&resolved_id, athenas_core::ModelProfile::default());
+    }
+    Json(serde_json::json!({
+        "status": "reset",
+        "model_id": resolved_id,
+    }))
+    .into_response()
+}
+
 /// Build an OpenAI-compatible SSE `delta` object from a backend `StreamChunk`.
 /// Reasoning tokens go to `delta.reasoning_content` (never `delta.content`) so
 /// clients such as OpenCode can separate thinking traces from the final answer.
@@ -4888,6 +5263,36 @@ mod tests {
 
         // Empty chunk -> skipped
         assert!(build_chat_stream_delta(&StreamChunk::default(), &mut first).is_none());
+    }
+
+    #[test]
+    fn apply_model_profile_fills_omitted_fields_without_overriding_client() {
+        let global = athenas_core::AppConfig::default().inference;
+        let profile = athenas_core::ModelProfile {
+            temperature: Some(0.25),
+            min_p: Some(0.05),
+            repeat_penalty: Some(1.08),
+            max_tokens: Some(4096),
+            system_prompt: Some("You are a coding assistant.".to_string()),
+            ..Default::default()
+        };
+        let eff = profile.resolve(&global);
+
+        let mut req = ChatRequest {
+            messages: vec![ChatMessage::user("hi")],
+            temperature: Some(0.9), // explicit client value must win
+            ..Default::default()
+        };
+        apply_model_profile_to_chat_request(&mut req, &eff);
+        assert_eq!(req.temperature, Some(0.9));
+        assert_eq!(req.min_p, Some(0.05));
+        assert_eq!(req.repeat_penalty, Some(1.08));
+        assert_eq!(req.max_tokens, Some(4096));
+        assert_eq!(req.messages.len(), 2);
+        assert!(matches!(
+            req.messages[0].role,
+            athenas_inference::Role::System
+        ));
     }
 
     fn test_app_state() -> AppState {

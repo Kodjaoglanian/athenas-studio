@@ -61,6 +61,12 @@ pub trait Backend: Send + Sync {
         Ok(true)
     }
 
+    /// True when the backend detected a fatal runtime error (e.g. Vulkan
+    /// `ErrorDeviceLost` or watchdog timeout) and should be restarted.
+    fn needs_recovery(&self) -> bool {
+        false
+    }
+
     /// Clone into a boxed trait object (for spawning background tasks).
     /// Only needs to support read-only operations (chat, complete, stream).
     fn boxed_clone(&self) -> Box<dyn Backend>;

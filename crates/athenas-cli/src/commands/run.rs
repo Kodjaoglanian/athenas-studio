@@ -19,32 +19,10 @@ pub async fn run(
     let mut backend = BackendFactory::create_for_model(backend_type, &hardware, &model_path)?;
 
     let effective_gpu_layers = gpu_layers.unwrap_or(config.inference.default_gpu_layers);
-
-    let load_config = ModelLoadConfig {
-        model_path,
-        gpu_layers: effective_gpu_layers,
-        gpu_runtime: config.inference.gpu_runtime,
-        gpu_device: config.inference.gpu_device,
-        context_size: config.inference.default_context_size,
-        batch_size: config.inference.default_batch_size,
-        threads: config.inference.default_threads,
-        flash_attention: config.inference.flash_attention,
-        use_mmap: true,
-        use_mlock: false,
-        reasoning_enabled: config.inference.reasoning_enabled,
-        reasoning_budget: config.inference.reasoning_budget,
-        mmproj_path: None,
-        lora_paths: Vec::new(),
-        parallel_slots: 1,
-        draft_model_path: config
-            .inference
-            .draft_model
-            .as_deref()
-            .and_then(|p| athenas_core::resolve_draft_model_path(p, &config.paths.models_dir)),
-        draft_max_tokens: config.inference.draft_max_tokens,
-        draft_min_ctx: config.inference.draft_min_ctx,
-        auto_install_deps: config.inference.auto_install_deps,
-    };
+    let profile = athenas_core::ModelProfileStore::default_store().load(&model_path);
+    let mut load_config = ModelLoadConfig::from_profile(model_path, &config, &profile);
+    load_config.gpu_layers = effective_gpu_layers;
+    load_config.parallel_slots = 1;
 
     backend.load_model(load_config).await?;
 
@@ -62,6 +40,7 @@ pub async fn run(
         response_format: None,
         grammar: None,
         reasoning_effort: None,
+        ..Default::default()
     };
 
     let response = backend.chat(req).await?;

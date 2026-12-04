@@ -1,6 +1,7 @@
 pub mod config;
 pub mod errors;
 pub mod hardware;
+pub mod model_profile;
 pub mod model_registry;
 pub mod update_check;
 
@@ -12,6 +13,9 @@ pub use errors::{AthenasError, Result};
 pub use hardware::{
     detect_memory_mb, estimate_model_memory, estimate_model_ram_mb, is_apu_name, GpuInfo,
     GpuMemorySample, HardwareDetector, HardwareInfo, ModelMemoryEstimate,
+};
+pub use model_profile::{
+    EffectiveModelProfile, KvCacheType, ModelProfile, ModelProfileStore, SpeculativeMode,
 };
 pub use model_registry::{
     dir_size, fix_gguf_phantom_mtp, is_decision_architecture, is_draft_only_architecture,

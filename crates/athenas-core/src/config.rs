@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::errors::{AthenasError, Result};
+use crate::model_profile::{KvCacheType, SpeculativeMode};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -35,10 +36,24 @@ pub struct InferenceConfig {
     pub gpu_device: Option<u32>,
     pub default_context_size: u32,
     pub default_batch_size: u32,
+    /// Physical microbatch size (`--ubatch-size`), decoupled from logical `default_batch_size`
+    /// to prevent Vulkan/iGPU command-buffer timeouts (`ErrorDeviceLost`) at large batch sizes.
+    #[serde(default = "default_ubatch_size_cfg")]
+    pub default_ubatch_size: u32,
     pub default_threads: u32,
     pub flash_attention: bool,
+    /// KV cache quantization (`f16`, `q8_0`, `q4_0`). Quantized KV requires Flash Attention
+    /// and cuts KV memory & bandwidth pressure in half (`q8_0`) on long contexts.
+    #[serde(default)]
+    pub kv_cache_type: KvCacheType,
     pub default_temperature: f32,
     pub default_top_p: f32,
+    #[serde(default)]
+    pub default_min_p: Option<f32>,
+    #[serde(default)]
+    pub default_top_k: Option<u32>,
+    #[serde(default)]
+    pub default_repeat_penalty: Option<f32>,
     pub default_max_tokens: u32,
     #[serde(default = "default_true")]
     pub streaming_enabled: bool,
@@ -80,6 +95,16 @@ pub struct InferenceConfig {
     /// Minimum context size for the draft model.
     #[serde(default = "default_draft_min_ctx_cfg")]
     pub draft_min_ctx: u32,
+    /// Model-free speculative decoding mode (`none`, `ngram-cache`, `ngram-simple`, `ngram-mod`).
+    #[serde(default)]
+    pub spec_mode: SpeculativeMode,
+    /// Persist and reuse prompt KV prefixes on disk (`--slot-save-path` + `--cache-reuse`).
+    #[serde(default = "default_true")]
+    pub prompt_cache_enabled: bool,
+}
+
+fn default_ubatch_size_cfg() -> u32 {
+    512
 }
 
 fn default_draft_max_tokens_cfg() -> u32 {
@@ -383,11 +408,16 @@ impl Default for AppConfig {
                 gpu_runtime: GpuRuntime::Auto,
                 gpu_device: None,
                 default_context_size: 2048,
-                default_batch_size: 256,
+                default_batch_size: 512,
+                default_ubatch_size: 512,
                 default_threads: num_threads(),
                 flash_attention: true,
+                kv_cache_type: KvCacheType::Q8_0,
                 default_temperature: 0.7,
                 default_top_p: 0.9,
+                default_min_p: None,
+                default_top_k: None,
+                default_repeat_penalty: None,
                 default_max_tokens: 2048,
                 streaming_enabled: true,
                 reasoning_enabled: true,
@@ -401,6 +431,8 @@ impl Default for AppConfig {
                 draft_model: None,
                 draft_max_tokens: 4,
                 draft_min_ctx: 512,
+                spec_mode: SpeculativeMode::None,
+                prompt_cache_enabled: true,
             },
             server: ServerConfig {
                 default_host: "127.0.0.1".to_string(),

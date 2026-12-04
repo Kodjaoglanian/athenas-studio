@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use athenas_inference::{Backend, ModelInfo};
+use athenas_core::{ModelProfile, ModelProfileStore};
+use athenas_inference::{Backend, ModelInfo, ModelLoadConfig};
 use tokio::sync::Mutex;
 
 /// Shared backend reference that can outlive the manager lock.
@@ -20,6 +21,10 @@ pub struct LoadedModel {
 pub struct ModelManager {
     /// Map of model_id -> backend
     backends: HashMap<String, SharedBackend>,
+    /// Per-model configuration overrides (hot-editable for generation params)
+    profiles: HashMap<String, ModelProfile>,
+    /// Last load configuration per model (used for transparent auto-recovery)
+    load_configs: HashMap<String, ModelLoadConfig>,
     /// The default model id used when no model is specified in a request
     default_model: Option<String>,
 }
@@ -34,6 +39,8 @@ impl ModelManager {
     pub fn new() -> Self {
         Self {
             backends: HashMap::new(),
+            profiles: HashMap::new(),
+            load_configs: HashMap::new(),
             default_model: None,
         }
     }
@@ -41,16 +48,27 @@ impl ModelManager {
     /// Create a manager pre-loaded with a single backend (backward compat).
     pub fn with_default(backend: Box<dyn Backend>) -> Self {
         let mut mgr = Self::new();
-        if let Some(info) = backend.model_info() {
-            let id = info.name.clone();
-            mgr.backends.insert(id.clone(), Arc::from(backend));
-            mgr.default_model = Some(id);
-        }
+        mgr.add(backend);
         mgr
     }
 
     /// Add a backend to the manager. If it's the first, it becomes the default.
     pub fn add(&mut self, backend: Box<dyn Backend>) -> String {
+        let id_hint = backend
+            .model_info()
+            .map(|i| i.name)
+            .unwrap_or_else(|| "unknown".to_string());
+        let profile = ModelProfileStore::default_store().load(&id_hint);
+        self.add_with_config(backend, None, profile)
+    }
+
+    /// Add a backend along with its `ModelLoadConfig` and per-model `ModelProfile`.
+    pub fn add_with_config(
+        &mut self,
+        backend: Box<dyn Backend>,
+        load_config: Option<ModelLoadConfig>,
+        profile: ModelProfile,
+    ) -> String {
         let info = backend.model_info().unwrap_or(ModelInfo {
             name: "unknown".to_string(),
             context_size: 0,
@@ -60,10 +78,44 @@ impl ModelManager {
         });
         let id = info.name.clone();
         self.backends.insert(id.clone(), Arc::from(backend));
+        self.profiles.insert(id.clone(), profile);
+        if let Some(cfg) = load_config {
+            self.load_configs.insert(id.clone(), cfg);
+        }
         if self.default_model.is_none() {
             self.default_model = Some(id.clone());
         }
         id
+    }
+
+    /// Replace an existing model's backend (e.g. after GPU `ErrorDeviceLost` recovery).
+    pub fn replace_backend(
+        &mut self,
+        model_id: &str,
+        backend: Box<dyn Backend>,
+        load_config: ModelLoadConfig,
+    ) {
+        self.backends
+            .insert(model_id.to_string(), Arc::from(backend));
+        self.load_configs.insert(model_id.to_string(), load_config);
+    }
+
+    /// Get the in-memory `ModelProfile` for a model (falling back to disk/default).
+    pub fn get_profile(&self, model_id: &str) -> ModelProfile {
+        self.profiles
+            .get(model_id)
+            .cloned()
+            .unwrap_or_else(|| ModelProfileStore::default_store().load(model_id))
+    }
+
+    /// Hot-update the in-memory `ModelProfile` for a loaded model.
+    pub fn set_profile(&mut self, model_id: &str, profile: ModelProfile) {
+        self.profiles.insert(model_id.to_string(), profile);
+    }
+
+    /// Retrieve the stored `ModelLoadConfig` for auto-recovery.
+    pub fn get_load_config(&self, model_id: &str) -> Option<ModelLoadConfig> {
+        self.load_configs.get(model_id).cloned()
     }
 
     /// Remove a model from the manager.
@@ -74,6 +126,8 @@ impl ModelManager {
     /// is dropped (graceful drain via the backend's `Drop` impl).
     pub async fn remove(&mut self, model_id: &str) -> Result<(), String> {
         if self.backends.remove(model_id).is_some() {
+            self.profiles.remove(model_id);
+            self.load_configs.remove(model_id);
             tracing::info!("Model '{}' removed from manager", model_id);
             if self.default_model.as_deref() == Some(model_id) {
                 self.default_model = self.backends.keys().next().cloned();

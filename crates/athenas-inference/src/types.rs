@@ -141,7 +141,7 @@ impl ChatMessage {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
@@ -166,26 +166,16 @@ pub struct ChatRequest {
     /// Optional per-request reasoning effort ("none", "minimal", "low", "medium", "high")
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-}
-
-impl Default for ChatRequest {
-    fn default() -> Self {
-        Self {
-            model: String::new(),
-            messages: Vec::new(),
-            temperature: Some(0.7),
-            top_p: Some(0.9),
-            max_tokens: Some(2048),
-            stream: false,
-            stop: None,
-            seed: None,
-            tools: None,
-            tool_choice: None,
-            response_format: None,
-            grammar: None,
-            reasoning_effort: None,
-        }
-    }
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,6 +241,9 @@ pub struct StreamChunk {
     /// Final finish reason on the terminating chunk ("stop", "tool_calls", "length", etc.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
+    /// Optional error message propagated to streaming clients when backend fails mid-stream
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,8 +258,14 @@ pub struct ModelLoadConfig {
     pub gpu_device: Option<u32>,
     pub context_size: u32,
     pub batch_size: u32,
+    /// Physical microbatch size (`--ubatch-size`), decoupled from `batch_size`.
+    #[serde(default = "default_ubatch_size")]
+    pub ubatch_size: u32,
     pub threads: u32,
     pub flash_attention: bool,
+    /// KV cache quantization (`f16`, `q8_0`, `q4_0`).
+    #[serde(default)]
+    pub kv_cache_type: athenas_core::KvCacheType,
     pub use_mmap: bool,
     pub use_mlock: bool,
     pub reasoning_enabled: bool,
@@ -291,10 +290,52 @@ pub struct ModelLoadConfig {
     /// Minimum context size for the draft model.
     #[serde(default = "default_draft_min_ctx")]
     pub draft_min_ctx: u32,
+    /// Model-free speculative decoding mode (`none`, `ngram-cache`, `ngram-simple`, `ngram-mod`).
+    #[serde(default)]
+    pub spec_mode: athenas_core::SpeculativeMode,
+    /// Persist and reuse prompt KV prefixes on disk (`--slot-save-path` + `--cache-reuse`).
+    #[serde(default = "default_true_bool")]
+    pub prompt_cache_enabled: bool,
+    /// Directory for persisted llama-server KV slots (auto-resolved if None).
+    #[serde(default)]
+    pub slot_save_path: Option<String>,
+    /// Model-level generation defaults (used when a request omits them).
+    #[serde(default = "default_temperature")]
+    pub default_temperature: f32,
+    #[serde(default = "default_top_p")]
+    pub default_top_p: f32,
+    #[serde(default)]
+    pub default_min_p: Option<f32>,
+    #[serde(default)]
+    pub default_top_k: Option<u32>,
+    #[serde(default)]
+    pub default_repeat_penalty: Option<f32>,
+    #[serde(default = "default_max_tokens")]
+    pub default_max_tokens: u32,
     /// Allow installing missing system libraries (libgomp, Vulkan loader)
     /// via the OS package manager. Default false.
     #[serde(default)]
     pub auto_install_deps: bool,
+}
+
+fn default_ubatch_size() -> u32 {
+    512
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn default_temperature() -> f32 {
+    0.7
+}
+
+fn default_top_p() -> f32 {
+    0.9
+}
+
+fn default_max_tokens() -> u32 {
+    2048
 }
 
 fn default_draft_max_tokens() -> u32 {
@@ -309,6 +350,68 @@ fn default_parallel_slots() -> u32 {
     4
 }
 
+impl ModelLoadConfig {
+    /// Single-source-of-truth builder combining global `AppConfig` with a
+    /// per-model `ModelProfile`.
+    pub fn from_profile(
+        model_path: String,
+        config: &athenas_core::AppConfig,
+        profile: &athenas_core::ModelProfile,
+    ) -> Self {
+        let eff = profile.resolve(&config.inference);
+        let draft_model_path = eff
+            .draft_model
+            .as_deref()
+            .and_then(|p| athenas_core::resolve_draft_model_path(p, &config.paths.models_dir));
+        let slot_save_path = if eff.prompt_cache_enabled {
+            let key = athenas_core::ModelProfileStore::profile_key(&model_path);
+            Some(
+                config
+                    .paths
+                    .cache_dir
+                    .join("slots")
+                    .join(key)
+                    .to_string_lossy()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        Self {
+            model_path,
+            gpu_layers: eff.gpu_layers,
+            gpu_runtime: config.inference.gpu_runtime,
+            gpu_device: config.inference.gpu_device,
+            context_size: eff.context_size,
+            batch_size: eff.batch_size,
+            ubatch_size: eff.ubatch_size,
+            threads: config.inference.default_threads,
+            flash_attention: eff.flash_attention,
+            kv_cache_type: eff.kv_cache_type,
+            use_mmap: true,
+            use_mlock: false,
+            reasoning_enabled: eff.reasoning_enabled,
+            reasoning_budget: eff.reasoning_budget,
+            mmproj_path: None,
+            lora_paths: config.inference.lora_paths.clone(),
+            parallel_slots: eff.parallel_slots,
+            draft_model_path,
+            draft_max_tokens: eff.draft_max_tokens,
+            draft_min_ctx: config.inference.draft_min_ctx,
+            spec_mode: eff.spec_mode,
+            prompt_cache_enabled: eff.prompt_cache_enabled,
+            slot_save_path,
+            default_temperature: eff.temperature,
+            default_top_p: eff.top_p,
+            default_min_p: eff.min_p,
+            default_top_k: eff.top_k,
+            default_repeat_penalty: eff.repeat_penalty,
+            default_max_tokens: eff.max_tokens,
+            auto_install_deps: config.inference.auto_install_deps,
+        }
+    }
+}
+
 impl Default for ModelLoadConfig {
     fn default() -> Self {
         let total_threads = std::thread::available_parallelism()
@@ -320,10 +423,12 @@ impl Default for ModelLoadConfig {
             gpu_runtime: athenas_core::GpuRuntime::Auto,
             gpu_device: None,
             context_size: 2048,
-            batch_size: 256,
+            batch_size: 512,
+            ubatch_size: 512,
             // Leave at least 1 core free for the system
             threads: total_threads.saturating_sub(1).max(1),
             flash_attention: true,
+            kv_cache_type: athenas_core::KvCacheType::Q8_0,
             use_mmap: true,
             use_mlock: false,
             reasoning_enabled: true,
@@ -334,6 +439,15 @@ impl Default for ModelLoadConfig {
             draft_model_path: None,
             draft_max_tokens: 4,
             draft_min_ctx: 512,
+            spec_mode: athenas_core::SpeculativeMode::None,
+            prompt_cache_enabled: true,
+            slot_save_path: None,
+            default_temperature: 0.7,
+            default_top_p: 0.9,
+            default_min_p: None,
+            default_top_k: None,
+            default_repeat_penalty: None,
+            default_max_tokens: 2048,
             auto_install_deps: false,
         }
     }

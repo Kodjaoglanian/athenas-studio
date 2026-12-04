@@ -142,12 +142,16 @@ pub enum ConfigField {
     GpuLayers,
     ContextSize,
     BatchSize,
+    UBatchSize,
     Threads,
     FlashAttention,
+    KvCacheType,
     // Generation params
     MaxTokens,
     Temperature,
     TopP,
+    MinP,
+    RepeatPenalty,
     Reasoning,
     ReasoningBudget,
     // Hardware protection
@@ -160,6 +164,8 @@ pub enum ConfigField {
     DraftModel,
     DraftMaxTokens,
     DraftMinCtx,
+    SpecMode,
+    PromptCacheEnabled,
     // Vector store
     VectorStoreEnabled,
     VectorStoreMaxDocs,
@@ -205,11 +211,15 @@ impl ConfigField {
             ConfigField::GpuLayers,
             ConfigField::ContextSize,
             ConfigField::BatchSize,
+            ConfigField::UBatchSize,
             ConfigField::Threads,
             ConfigField::FlashAttention,
+            ConfigField::KvCacheType,
             ConfigField::MaxTokens,
             ConfigField::Temperature,
             ConfigField::TopP,
+            ConfigField::MinP,
+            ConfigField::RepeatPenalty,
             ConfigField::Reasoning,
             ConfigField::ReasoningBudget,
             ConfigField::RamReserve,
@@ -220,6 +230,8 @@ impl ConfigField {
             ConfigField::DraftModel,
             ConfigField::DraftMaxTokens,
             ConfigField::DraftMinCtx,
+            ConfigField::SpecMode,
+            ConfigField::PromptCacheEnabled,
             ConfigField::VectorStoreEnabled,
             ConfigField::VectorStoreMaxDocs,
             ConfigField::VectorStoreTopK,
@@ -260,11 +272,15 @@ impl ConfigField {
             ConfigField::GpuLayers => "GPU Layers",
             ConfigField::ContextSize => "Context Size",
             ConfigField::BatchSize => "Batch Size",
+            ConfigField::UBatchSize => "UBatch Size",
             ConfigField::Threads => "Threads",
             ConfigField::FlashAttention => "Flash Attention",
+            ConfigField::KvCacheType => "KV Cache Type",
             ConfigField::MaxTokens => "Max Tokens",
             ConfigField::Temperature => "Temperature",
             ConfigField::TopP => "Top P",
+            ConfigField::MinP => "Min P",
+            ConfigField::RepeatPenalty => "Repeat Penalty",
             ConfigField::Reasoning => "Reasoning/Thinking",
             ConfigField::ReasoningBudget => "Reasoning Budget",
             ConfigField::RamReserve => "RAM Reserve (MB)",
@@ -275,6 +291,8 @@ impl ConfigField {
             ConfigField::DraftModel => "Draft Model",
             ConfigField::DraftMaxTokens => "Draft Max Tokens",
             ConfigField::DraftMinCtx => "Draft Min Ctx",
+            ConfigField::SpecMode => "Speculative Mode",
+            ConfigField::PromptCacheEnabled => "Prompt Disk Cache",
             ConfigField::VectorStoreEnabled => "Vector Store",
             ConfigField::VectorStoreMaxDocs => "VS Max Documents",
             ConfigField::VectorStoreTopK => "VS Default Top-K",
@@ -315,11 +333,15 @@ impl ConfigField {
             | ConfigField::GpuLayers
             | ConfigField::ContextSize
             | ConfigField::BatchSize
+            | ConfigField::UBatchSize
             | ConfigField::Threads
             | ConfigField::FlashAttention
+            | ConfigField::KvCacheType
             | ConfigField::MaxTokens
             | ConfigField::Temperature
             | ConfigField::TopP
+            | ConfigField::MinP
+            | ConfigField::RepeatPenalty
             | ConfigField::Reasoning
             | ConfigField::ReasoningBudget
             | ConfigField::RamReserve
@@ -329,7 +351,9 @@ impl ConfigField {
             | ConfigField::LoraPaths
             | ConfigField::DraftModel
             | ConfigField::DraftMaxTokens
-            | ConfigField::DraftMinCtx => "ADVANCED",
+            | ConfigField::DraftMinCtx
+            | ConfigField::SpecMode
+            | ConfigField::PromptCacheEnabled => "ADVANCED",
             ConfigField::VectorStoreEnabled
             | ConfigField::VectorStoreMaxDocs
             | ConfigField::VectorStoreTopK => "VECTOR STORE",
@@ -373,6 +397,7 @@ impl ConfigField {
                 | ConfigField::FlashAttention
                 | ConfigField::Reasoning
                 | ConfigField::AutoResourceLimits
+                | ConfigField::PromptCacheEnabled
                 | ConfigField::VectorStoreEnabled
                 | ConfigField::OtelEnabled
                 | ConfigField::OtelExportLogs
@@ -417,11 +442,15 @@ impl ConfigField {
             | ConfigField::GpuLayers
             | ConfigField::ContextSize
             | ConfigField::BatchSize
+            | ConfigField::UBatchSize
             | ConfigField::Threads
             | ConfigField::FlashAttention
+            | ConfigField::KvCacheType
             | ConfigField::MaxTokens
             | ConfigField::Temperature
             | ConfigField::TopP
+            | ConfigField::MinP
+            | ConfigField::RepeatPenalty
             | ConfigField::Reasoning
             | ConfigField::ReasoningBudget => ServerSubTab::Inference,
             ConfigField::RamReserve
@@ -431,7 +460,9 @@ impl ConfigField {
             | ConfigField::LoraPaths
             | ConfigField::DraftModel
             | ConfigField::DraftMaxTokens
-            | ConfigField::DraftMinCtx => ServerSubTab::Advanced,
+            | ConfigField::DraftMinCtx
+            | ConfigField::SpecMode
+            | ConfigField::PromptCacheEnabled => ServerSubTab::Advanced,
             ConfigField::VectorStoreEnabled
             | ConfigField::VectorStoreMaxDocs
             | ConfigField::VectorStoreTopK => ServerSubTab::RagCache,
@@ -515,13 +546,17 @@ pub struct ServerPanelState {
     pub gpu_device: Option<u32>,
     pub context_size: u32,
     pub batch_size: u32,
+    pub ubatch_size: u32,
     pub threads: u32,
     pub flash_attention: bool,
+    pub kv_cache_type: athenas_core::KvCacheType,
 
     // Generation params
     pub max_tokens: u32,
     pub temperature: f32,
     pub top_p: f32,
+    pub min_p: Option<f32>,
+    pub repeat_penalty: Option<f32>,
     pub reasoning_enabled: bool,
     pub reasoning_budget: i32,
 
@@ -536,6 +571,8 @@ pub struct ServerPanelState {
     pub draft_model: String,
     pub draft_max_tokens: u32,
     pub draft_min_ctx: u32,
+    pub spec_mode: athenas_core::SpeculativeMode,
+    pub prompt_cache_enabled: bool,
     /// Pass-through from config — allows auto-installing system deps
     /// (libgomp, Vulkan loader) via the OS package manager.
     pub auto_install_deps: bool,
@@ -619,11 +656,15 @@ impl ServerPanelState {
             gpu_device: config.inference.gpu_device,
             context_size: config.inference.default_context_size,
             batch_size: config.inference.default_batch_size,
+            ubatch_size: config.inference.default_ubatch_size,
             threads: config.inference.default_threads,
             flash_attention: config.inference.flash_attention,
+            kv_cache_type: config.inference.kv_cache_type,
             max_tokens: config.inference.default_max_tokens,
             temperature: config.inference.default_temperature,
             top_p: config.inference.default_top_p,
+            min_p: config.inference.default_min_p,
+            repeat_penalty: config.inference.default_repeat_penalty,
             reasoning_enabled: config.inference.reasoning_enabled,
             reasoning_budget: config.inference.reasoning_budget,
             ram_reserve_mb: config.inference.ram_reserve_mb,
@@ -639,6 +680,8 @@ impl ServerPanelState {
                 .unwrap_or_default(),
             draft_max_tokens: config.inference.draft_max_tokens,
             draft_min_ctx: config.inference.draft_min_ctx,
+            spec_mode: config.inference.spec_mode,
+            prompt_cache_enabled: config.inference.prompt_cache_enabled,
             auto_install_deps: config.inference.auto_install_deps,
             vs_enabled: config.server.vector_store.enabled,
             vs_max_documents: config.server.vector_store.max_documents,
@@ -732,11 +775,15 @@ impl ServerPanelState {
         self.gpu_device = config.inference.gpu_device;
         self.context_size = config.inference.default_context_size;
         self.batch_size = config.inference.default_batch_size;
+        self.ubatch_size = config.inference.default_ubatch_size;
         self.threads = config.inference.default_threads;
         self.flash_attention = config.inference.flash_attention;
+        self.kv_cache_type = config.inference.kv_cache_type;
         self.max_tokens = config.inference.default_max_tokens;
         self.temperature = config.inference.default_temperature;
         self.top_p = config.inference.default_top_p;
+        self.min_p = config.inference.default_min_p;
+        self.repeat_penalty = config.inference.default_repeat_penalty;
         self.reasoning_enabled = config.inference.reasoning_enabled;
         self.reasoning_budget = config.inference.reasoning_budget;
         self.ram_reserve_mb = config.inference.ram_reserve_mb;
@@ -753,6 +800,8 @@ impl ServerPanelState {
             .unwrap_or_default();
         self.draft_max_tokens = config.inference.draft_max_tokens;
         self.draft_min_ctx = config.inference.draft_min_ctx;
+        self.spec_mode = config.inference.spec_mode;
+        self.prompt_cache_enabled = config.inference.prompt_cache_enabled;
         self.vs_enabled = config.server.vector_store.enabled;
         self.vs_max_documents = config.server.vector_store.max_documents;
         self.vs_top_k = config.server.vector_store.default_top_k;
@@ -907,11 +956,21 @@ impl ServerPanelState {
             }
             ConfigField::ContextSize => self.context_size.to_string(),
             ConfigField::BatchSize => self.batch_size.to_string(),
+            ConfigField::UBatchSize => self.ubatch_size.to_string(),
             ConfigField::Threads => self.threads.to_string(),
             ConfigField::FlashAttention => on_off(self.flash_attention),
+            ConfigField::KvCacheType => format!("◀ {} ▶", self.kv_cache_type),
             ConfigField::MaxTokens => self.max_tokens.to_string(),
             ConfigField::Temperature => self.temperature.to_string(),
             ConfigField::TopP => self.top_p.to_string(),
+            ConfigField::MinP => self
+                .min_p
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "(off)".to_string()),
+            ConfigField::RepeatPenalty => self
+                .repeat_penalty
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "(off)".to_string()),
             ConfigField::Reasoning => on_off(self.reasoning_enabled),
             ConfigField::ReasoningBudget => self.reasoning_budget.to_string(),
             ConfigField::RamReserve => self.ram_reserve_mb.to_string(),
@@ -941,6 +1000,8 @@ impl ServerPanelState {
             }
             ConfigField::DraftMaxTokens => self.draft_max_tokens.to_string(),
             ConfigField::DraftMinCtx => self.draft_min_ctx.to_string(),
+            ConfigField::SpecMode => format!("◀ {} ▶", self.spec_mode),
+            ConfigField::PromptCacheEnabled => on_off(self.prompt_cache_enabled),
             ConfigField::VectorStoreEnabled => on_off(self.vs_enabled),
             ConfigField::VectorStoreMaxDocs => {
                 if self.vs_max_documents == 0 {
@@ -1051,12 +1112,20 @@ impl ServerPanelState {
                 "-1 = all layers on GPU (CUDA/ROCm/Vulkan/Metal), 0 = CPU only"
             }
             ConfigField::ContextSize => "Context window size in tokens",
-            ConfigField::BatchSize => "Prompt processing batch size",
+            ConfigField::BatchSize => "Logical prompt batch size (e.g. 512-2048)",
+            ConfigField::UBatchSize => {
+                "Physical GPU microbatch (256-512 prevents Vulkan ErrorDeviceLost)"
+            }
             ConfigField::Threads => "CPU threads (0 = auto)",
             ConfigField::FlashAttention => "Enable flash attention if supported",
-            ConfigField::MaxTokens => "Max tokens to generate (e.g. 2048)",
-            ConfigField::Temperature => "0.0 - 2.0 (creativity)",
-            ConfigField::TopP => "0.0 - 1.0 (nucleus sampling)",
+            ConfigField::KvCacheType => {
+                "Left/Right: f16 | q8_0 (~50% less KV RAM & faster long ctx) | q4_0"
+            }
+            ConfigField::MaxTokens => "Max tokens to generate (e.g. 4096)",
+            ConfigField::Temperature => "0.0 - 2.0 (saved per model profile; hot-applied)",
+            ConfigField::TopP => "0.0 - 1.0 (nucleus sampling; saved per model profile)",
+            ConfigField::MinP => "0.0 - 1.0 (empty = off; recommended 0.05 for coding)",
+            ConfigField::RepeatPenalty => "0.5 - 2.0 (empty = off; e.g. 1.05-1.15)",
             ConfigField::Reasoning => "Enable thinking mode (Qwen3.5, DeepSeek R1)",
             ConfigField::ReasoningBudget => "-1 = unlimited, 0 = off, N = token limit",
             ConfigField::RamReserve => "MB reserved for OS (e.g. 2048)",
@@ -1071,6 +1140,12 @@ impl ServerPanelState {
                 "Max tokens draft model proposes per step (default 4; 3-7 for dspark)"
             }
             ConfigField::DraftMinCtx => "Minimum context size for draft model",
+            ConfigField::SpecMode => {
+                "Left/Right: model-free speculative decoding (ngram-cache accelerates code edits)"
+            }
+            ConfigField::PromptCacheEnabled => {
+                "Persist KV prefix cache to disk (--slot-save-path + --cache-reuse)"
+            }
             ConfigField::VectorStoreEnabled => "Enable integrated vector store for RAG",
             ConfigField::VectorStoreMaxDocs => "Max documents (0 = unlimited)",
             ConfigField::VectorStoreTopK => "Default search results count",
@@ -1108,6 +1183,13 @@ impl ServerPanelState {
             ConfigField::DraftModel => self.draft_model.clone(),
             ConfigField::DraftMaxTokens => self.draft_max_tokens.to_string(),
             ConfigField::DraftMinCtx => self.draft_min_ctx.to_string(),
+            ConfigField::KvCacheType => self.kv_cache_type.to_string(),
+            ConfigField::SpecMode => self.spec_mode.to_string(),
+            ConfigField::MinP => self.min_p.map(|v| v.to_string()).unwrap_or_default(),
+            ConfigField::RepeatPenalty => self
+                .repeat_penalty
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
             ConfigField::OtelEndpoint => self.otel_endpoint.clone(),
             ConfigField::OtelEnvironment => self.otel_environment.clone(),
             ConfigField::IpAllowlist => self.ip_allowlist.clone(),
@@ -1245,6 +1327,19 @@ impl ServerPanelState {
                 }
                 self.batch_size = n;
             }
+            ConfigField::UBatchSize => {
+                let n = value
+                    .parse::<u32>()
+                    .map_err(|_| "Must be a positive number")?;
+                if n == 0 {
+                    return Err("Must be at least 1".to_string());
+                }
+                self.ubatch_size = n;
+            }
+            ConfigField::KvCacheType => {
+                self.kv_cache_type = athenas_core::KvCacheType::from_str_loose(&value)
+                    .ok_or_else(|| "Must be: f16, q8_0, or q4_0".to_string())?;
+            }
             ConfigField::Threads => {
                 self.threads = value
                     .parse::<u32>()
@@ -1276,6 +1371,32 @@ impl ServerPanelState {
                     return Err("Must be between 0.0 and 1.0".to_string());
                 }
                 self.top_p = v;
+            }
+            ConfigField::MinP => {
+                if value.is_empty() || value.eq_ignore_ascii_case("off") {
+                    self.min_p = None;
+                } else {
+                    let v = value
+                        .parse::<f32>()
+                        .map_err(|_| "Must be a float (0.0-1.0) or empty")?;
+                    if !(0.0..=1.0).contains(&v) {
+                        return Err("Must be between 0.0 and 1.0".to_string());
+                    }
+                    self.min_p = Some(v);
+                }
+            }
+            ConfigField::RepeatPenalty => {
+                if value.is_empty() || value.eq_ignore_ascii_case("off") {
+                    self.repeat_penalty = None;
+                } else {
+                    let v = value
+                        .parse::<f32>()
+                        .map_err(|_| "Must be a float (0.5-2.0) or empty")?;
+                    if !(0.5..=2.0).contains(&v) {
+                        return Err("Must be between 0.5 and 2.0".to_string());
+                    }
+                    self.repeat_penalty = Some(v);
+                }
             }
             ConfigField::ReasoningBudget => {
                 self.reasoning_budget = value
@@ -1325,6 +1446,12 @@ impl ServerPanelState {
                     return Err("Must be 64-65536".to_string());
                 }
                 self.draft_min_ctx = n;
+            }
+            ConfigField::SpecMode => {
+                self.spec_mode =
+                    athenas_core::SpeculativeMode::from_str_loose(&value).ok_or_else(|| {
+                        "Must be: none, ngram-cache, ngram-simple, or ngram-mod".to_string()
+                    })?;
             }
             ConfigField::VectorStoreMaxDocs => {
                 self.vs_max_documents = value
@@ -1382,6 +1509,9 @@ impl ServerPanelState {
             ConfigField::AutoResourceLimits => {
                 self.auto_resource_limits = !self.auto_resource_limits;
             }
+            ConfigField::PromptCacheEnabled => {
+                self.prompt_cache_enabled = !self.prompt_cache_enabled;
+            }
             ConfigField::VectorStoreEnabled => self.vs_enabled = !self.vs_enabled,
             ConfigField::OtelEnabled => self.otel_enabled = !self.otel_enabled,
             ConfigField::OtelExportLogs => self.otel_export_logs = !self.otel_export_logs,
@@ -1415,6 +1545,90 @@ impl ServerPanelState {
         };
         self.gpu_runtime = next;
         next
+    }
+
+    pub fn cycle_kv_cache_type(&mut self, forward: bool) -> athenas_core::KvCacheType {
+        self.kv_cache_type = self.kv_cache_type.cycle(forward);
+        self.kv_cache_type
+    }
+
+    pub fn cycle_spec_mode(&mut self, forward: bool) -> athenas_core::SpeculativeMode {
+        self.spec_mode = self.spec_mode.cycle(forward);
+        self.spec_mode
+    }
+
+    /// Build a `ModelProfile` snapshot from the panel's current per-model settings.
+    pub fn build_selected_model_profile(&self) -> athenas_core::ModelProfile {
+        athenas_core::ModelProfile {
+            context_size: Some(self.context_size),
+            batch_size: Some(self.batch_size),
+            ubatch_size: Some(self.ubatch_size),
+            gpu_layers: Some(self.gpu_layers),
+            flash_attention: Some(self.flash_attention),
+            kv_cache_type: Some(self.kv_cache_type),
+            parallel_slots: Some(self.parallel_slots),
+            reasoning_enabled: Some(self.reasoning_enabled),
+            reasoning_budget: Some(self.reasoning_budget),
+            draft_model: Some(if self.draft_model.is_empty() {
+                "none".to_string()
+            } else {
+                self.draft_model.clone()
+            }),
+            draft_max_tokens: Some(self.draft_max_tokens),
+            spec_mode: Some(self.spec_mode),
+            prompt_cache_enabled: Some(self.prompt_cache_enabled),
+            temperature: Some(self.temperature),
+            top_p: Some(self.top_p),
+            min_p: self.min_p,
+            top_k: None,
+            repeat_penalty: self.repeat_penalty,
+            presence_penalty: None,
+            frequency_penalty: None,
+            max_tokens: Some(self.max_tokens),
+            system_prompt: None,
+        }
+    }
+
+    /// Load the saved per-model profile (overlaid on global defaults) for the
+    /// currently selected model.
+    pub fn load_profile_for_selected_model(&mut self, config: &AppConfig) {
+        let Some(path) = self.selected_model_path() else {
+            return;
+        };
+        let profile = athenas_core::ModelProfileStore::default_store().load(&path);
+        let eff = profile.resolve(&config.inference);
+        self.context_size = eff.context_size;
+        self.batch_size = eff.batch_size;
+        self.ubatch_size = eff.ubatch_size;
+        self.gpu_layers = eff.gpu_layers;
+        self.flash_attention = eff.flash_attention;
+        self.kv_cache_type = eff.kv_cache_type;
+        self.parallel_slots = eff.parallel_slots;
+        self.reasoning_enabled = eff.reasoning_enabled;
+        self.reasoning_budget = eff.reasoning_budget;
+        self.draft_model = match eff.draft_model.as_deref() {
+            Some(s) if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off") => {
+                String::new()
+            }
+            Some(s) => s.replace(['\r', '\n'], "").trim().to_string(),
+            None => String::new(),
+        };
+        self.draft_max_tokens = eff.draft_max_tokens;
+        self.spec_mode = eff.spec_mode;
+        self.prompt_cache_enabled = eff.prompt_cache_enabled;
+        self.temperature = eff.temperature;
+        self.top_p = eff.top_p;
+        self.min_p = eff.min_p;
+        self.repeat_penalty = eff.repeat_penalty;
+        self.max_tokens = eff.max_tokens;
+    }
+
+    /// Persist the current inference settings as the selected model's profile.
+    pub fn save_selected_model_profile(&self) -> Option<String> {
+        let path = self.selected_model_path()?;
+        let profile = self.build_selected_model_profile();
+        let _ = athenas_core::ModelProfileStore::default_store().save(&path, &profile);
+        Some(athenas_core::ModelProfileStore::profile_key(&path))
     }
 
     /// Cycle `draft_model` through `(none)` (off), `auto` (sibling dspark/dflash),
@@ -1597,6 +1811,18 @@ impl ServerPanelState {
     }
 
     pub fn build_load_config(&self, model_path: &str) -> ModelLoadConfig {
+        let slot_save_path = if self.prompt_cache_enabled {
+            let key = athenas_core::ModelProfileStore::profile_key(model_path);
+            let cache_dir = dirs::home_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                .join(".athenas")
+                .join("cache")
+                .join("slots")
+                .join(key);
+            Some(cache_dir.to_string_lossy().to_string())
+        } else {
+            None
+        };
         ModelLoadConfig {
             model_path: model_path.to_string(),
             gpu_layers: self.gpu_layers,
@@ -1604,8 +1830,10 @@ impl ServerPanelState {
             gpu_device: self.gpu_device,
             context_size: self.context_size,
             batch_size: self.batch_size,
+            ubatch_size: self.ubatch_size.min(self.batch_size).max(1),
             threads: self.threads,
             flash_attention: self.flash_attention,
+            kv_cache_type: self.kv_cache_type,
             use_mmap: true,
             use_mlock: false,
             reasoning_enabled: self.reasoning_enabled,
@@ -1628,6 +1856,15 @@ impl ServerPanelState {
             },
             draft_max_tokens: self.draft_max_tokens,
             draft_min_ctx: self.draft_min_ctx,
+            spec_mode: self.spec_mode,
+            prompt_cache_enabled: self.prompt_cache_enabled,
+            slot_save_path,
+            default_temperature: self.temperature,
+            default_top_p: self.top_p,
+            default_min_p: self.min_p,
+            default_top_k: None,
+            default_repeat_penalty: self.repeat_penalty,
+            default_max_tokens: self.max_tokens,
             auto_install_deps: self.auto_install_deps,
         }
     }
@@ -1650,11 +1887,15 @@ impl ServerPanelState {
         config.inference.gpu_device = self.gpu_device;
         config.inference.default_context_size = self.context_size;
         config.inference.default_batch_size = self.batch_size;
+        config.inference.default_ubatch_size = self.ubatch_size;
         config.inference.default_threads = self.threads;
         config.inference.flash_attention = self.flash_attention;
+        config.inference.kv_cache_type = self.kv_cache_type;
         config.inference.default_max_tokens = self.max_tokens;
         config.inference.default_temperature = self.temperature;
         config.inference.default_top_p = self.top_p;
+        config.inference.default_min_p = self.min_p;
+        config.inference.default_repeat_penalty = self.repeat_penalty;
         config.inference.reasoning_enabled = self.reasoning_enabled;
         config.inference.reasoning_budget = self.reasoning_budget;
         config.inference.ram_reserve_mb = self.ram_reserve_mb;
@@ -1677,6 +1918,8 @@ impl ServerPanelState {
         };
         config.inference.draft_max_tokens = self.draft_max_tokens;
         config.inference.draft_min_ctx = self.draft_min_ctx;
+        config.inference.spec_mode = self.spec_mode;
+        config.inference.prompt_cache_enabled = self.prompt_cache_enabled;
         config.server.vector_store.enabled = self.vs_enabled;
         config.server.vector_store.max_documents = self.vs_max_documents;
         config.server.vector_store.default_top_k = self.vs_top_k;
