@@ -356,6 +356,8 @@ Output formats:
 | `/v1/models` | GET | List loaded models |
 | `/v1/models/load` | POST | Load an additional model at runtime |
 | `/v1/models/unload` | POST | Unload a model by ID |
+| `/v1/models/default` | POST | Set default model for requests without `model` |
+| `/v1/models/:id/profile` | GET / PUT / DELETE | Read, hot-update, or reset per-model profile (`~/.athenas/profiles/*.toml`) |
 | `/v1/files` | POST | Upload files for multimodal inference (images, documents) |
 | `/v1/audio/transcriptions` | POST | Transcribe audio with Whisper (multipart: file, model, language, response_format) |
 | `/v1/health` | GET | Health check with model info, uptime, and backend status |
@@ -385,6 +387,16 @@ curl http://127.0.0.1:8080/v1/models/load \
 curl http://127.0.0.1:8080/v1/models/unload \
   -H "Content-Type: application/json" \
   -d '{"model_id": "model-1"}'
+
+# Hot-update per-model sampling defaults (no reload needed)
+curl -X PUT http://127.0.0.1:8080/v1/models/model-1/profile \
+  -H "Content-Type: application/json" \
+  -d '{
+    "temperature": 0.25,
+    "min_p": 0.05,
+    "repeat_penalty": 1.08,
+    "max_tokens": 4096
+  }'
 ```
 
 ### Multimodal API
@@ -610,10 +622,15 @@ gpu_runtime = "auto"            # auto, cuda, rocm, vulkan, metal, cpu
 # gpu_device = 0                # GPU index (0, 1, 2, ...). None = auto
 default_context_size = 4096
 default_batch_size = 512
+default_ubatch_size = 512        # physical GPU microbatch (decoupled from batch_size)
 default_threads = 0             # 0 = auto-detect (leaves 1 core free)
 flash_attention = true
+kv_cache_type = "q8_0"          # f16, q8_0 (~50% less KV RAM), q4_0 (requires flash_attention)
 default_temperature = 0.7
 default_top_p = 0.9
+# default_min_p = 0.05          # optional min-p sampler
+# default_top_k = 40            # optional top-k sampler
+# default_repeat_penalty = 1.08 # optional repeat penalty
 default_max_tokens = 2048
 streaming_enabled = true
 # Reasoning/Thinking mode (Qwen3.5, DeepSeek R1, etc.)
@@ -625,7 +642,12 @@ cpu_reserve_cores = 1           # cores to leave free
 auto_resource_limits = true     # auto-cap threads/ctx/batch based on hardware
 # Advanced inference
 lora_paths = []                 # LoRA adapter paths (e.g. ["/path/to/adapter.gguf"])
-parallel_slots = 4              # parallel decoding slots (1=safe, 4=resilient but more RAM)
+parallel_slots = 1              # parallel decoding slots (1=safe, 4=resilient but more RAM)
+# draft_model = "auto"          # none/empty=off, "auto"=sibling dspark/dflash, or GGUF path
+draft_max_tokens = 4            # max tokens proposed per draft step
+draft_min_ctx = 512
+spec_mode = "none"              # none, ngram-cache, ngram-simple, ngram-mod (0 extra VRAM)
+prompt_cache_enabled = true     # persist KV prompt prefixes to disk (--slot-save-path + --cache-reuse)
 auto_install_deps = false       # allow apt/dnf/pacman to install missing libs (libgomp, Vulkan)
 
 [server]
