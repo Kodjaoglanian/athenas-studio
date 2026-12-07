@@ -130,11 +130,14 @@ pub async fn handle_mcp_request(req: JsonRpcRequest, ctx: &McpContext) -> Option
                     ));
                 }
             };
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             let (text, is_error) = match execute_tool(name, &args, ctx).await {
                 Ok(val) => {
-                    let pretty = serde_json::to_string_pretty(&val)
-                        .unwrap_or_else(|_| val.to_string());
+                    let pretty =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                     (pretty, false)
                 }
                 Err(msg) => (msg, true),
@@ -165,8 +168,8 @@ pub async fn handle_mcp_request(req: JsonRpcRequest, ctx: &McpContext) -> Option
             };
             match read_resource(uri, ctx).await {
                 Ok(val) => {
-                    let text = serde_json::to_string_pretty(&val)
-                        .unwrap_or_else(|_| val.to_string());
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                     Some(JsonRpcResponse::ok(
                         id,
                         json!({
@@ -197,7 +200,10 @@ pub async fn handle_mcp_request(req: JsonRpcRequest, ctx: &McpContext) -> Option
                     ));
                 }
             };
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             match get_prompt(name, &args) {
                 Some(prompt_val) => Some(JsonRpcResponse::ok(id, prompt_val)),
                 None => Some(JsonRpcResponse::err(
@@ -563,7 +569,7 @@ async fn execute_tool(name: &str, args: &Value, ctx: &McpContext) -> Result<Valu
                 let path = std::path::Path::new(&requested);
                 let size_bytes = if path.exists() {
                     if path.is_dir() {
-                        athenas_core::dir_size(path)
+                        athenas_core::dir_size(&path.to_path_buf())
                     } else {
                         std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
                     }
@@ -716,7 +722,7 @@ async fn execute_tool(name: &str, args: &Value, ctx: &McpContext) -> Result<Valu
                         .map_err(|e| format!("Failed to load model: {}", e))?;
 
                     let mut mgr = model_manager.lock().await;
-                    let id = mgr.add_with_config(backend, Some(load_cfg));
+                    let id = mgr.add_with_config(backend, Some(load_cfg), profile);
                     if set_default {
                         let _ = mgr.set_default(&id);
                     }
@@ -906,7 +912,9 @@ async fn execute_tool(name: &str, args: &Value, ctx: &McpContext) -> Result<Valu
             match ctx {
                 McpContext::InProcess { model_manager, .. } => {
                     let mut mgr = model_manager.lock().await;
-                    let resolved = mgr.resolve_id(&model_id).unwrap_or_else(|| model_id.clone());
+                    let resolved = mgr
+                        .resolve_id(&model_id)
+                        .unwrap_or_else(|| model_id.clone());
                     mgr.set_profile(&resolved, merged.clone());
                 }
                 McpContext::Remote {
@@ -941,10 +949,23 @@ async fn execute_tool(name: &str, args: &Value, ctx: &McpContext) -> Result<Valu
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "Missing required 'prompt'".to_string())?
                 .to_string();
-            let system = args.get("system").and_then(|v| v.as_str()).map(String::from);
-            let model = args.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let temperature = args.get("temperature").and_then(|v| v.as_f64()).map(|v| v as f32);
-            let max_tokens = args.get("max_tokens").and_then(|v| v.as_u64()).map(|v| v as u32);
+            let system = args
+                .get("system")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let model = args
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let temperature = args
+                .get("temperature")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32);
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
 
             match ctx {
                 McpContext::InProcess {
@@ -1134,7 +1155,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let tools = tools_resp.result.unwrap()["tools"].as_array().unwrap().clone();
+        let tools = tools_resp.result.unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
         assert_eq!(tools.len(), 10);
 
         let res_resp = handle_mcp_request(
@@ -1149,7 +1173,10 @@ mod tests {
         .await
         .unwrap();
         assert!(res_resp.error.is_none());
-        let text = res_resp.result.unwrap()["contents"][0]["text"].as_str().unwrap().to_string();
+        let text = res_resp.result.unwrap()["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert!(parsed["huggingface"]["token"].is_null());
 
