@@ -35,6 +35,7 @@
 - **Multiple Backends** — llama.cpp (CUDA/ROCm/Vulkan/CPU) and vLLM (CUDA/ROCm)
 - **GPU Auto-Download** — Automatically downloads the correct GPU-accelerated llama-server binary (Vulkan for Linux, CUDA for Windows, Metal for macOS) based on detected hardware
 - **HuggingFace Integration** — Search, download, and manage models from HuggingFace Hub with automatic mmproj download
+- **Native MCP Server (stdio & HTTP)** — Full Model Context Protocol (JSON-RPC 2.0) server via `athenas mcp` (stdio) and `POST /mcp` / `POST /v1/mcp` (HTTP), exposing 10 tools, 4 resources, and 2 prompts so Claude Code, Cursor, OpenCode, and other MCP clients can inspect hardware, manage models/profiles, and delegate local inference
 - **OpenAI & Anthropic-Compatible API Server** — Drop-in replacement for OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`) and **Anthropic (`/v1/messages` with streaming SSE, `thinking`, `tool_use`, and `x-api-key` auth)** so tools like Claude Code plug in natively
 - **SSD/NVMe Streaming & Lazy Tensor Loading** — Configurable `--load-mode` (`auto`, `mmap`, `mlock`, `mmap+mlock`, `dio` DirectIO, `none`) and `--lazy-mode` (`auto`, `on`, `off`) to run models larger than RAM/VRAM directly from NVMe
 - **Manual MoE Smart Offload & GPU Expert Cache** — Keep attention, KV cache, and shared experts on GPU while placing routed MoE experts in CPU RAM (`--cpu-moe` / `--n-cpu-moe N`) with an optional GPU hot-expert cache (`--moe-cache-mib`)
@@ -356,6 +357,7 @@ Output formats:
 | `/v1/completions` | POST | Text completions (with SSE streaming) |
 | `/v1/responses` | POST | OpenAI Responses API (with SSE streaming) |
 | `/v1/messages` | POST | **Anthropic Messages API** (streaming SSE, `thinking`, `tool_use`, `x-api-key`) |
+| `/mcp` & `/v1/mcp` | POST | **Model Context Protocol (MCP)** JSON-RPC 2.0 endpoint (tools, resources, prompts) |
 | `/v1/embeddings` | POST | Text embeddings (OpenAI-compatible) |
 | `/v1/systemone` | POST | Clef / decision models (`state` + typed `questions`; proxied to llama-server) |
 | `/v1/models` | GET | List loaded models |
@@ -447,6 +449,23 @@ curl http://127.0.0.1:8080/v1/chat/completions \
     "stream": true
   }'
 ```
+
+### Using with MCP Clients (`athenas mcp` & `POST /mcp`)
+
+Add Athenas Studio as an MCP server in Claude Code, Cursor, OpenCode, or any MCP-compatible client:
+
+```json
+{
+  "mcpServers": {
+    "athenas": {
+      "command": "athenas",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Or connect over Streamable HTTP to `http://127.0.0.1:8080/mcp` (supports `Authorization: Bearer` and `x-api-key`). See the [MCP Server Wiki](https://github.com/Kodjaoglanian/athenas-studio/wiki/MCP-Server) for all 10 tools, 4 resources, and 2 prompts.
 
 ### Using with Anthropic API / Claude Code (`/v1/messages`)
 
