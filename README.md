@@ -35,7 +35,10 @@
 - **Multiple Backends** — llama.cpp (CUDA/ROCm/Vulkan/CPU) and vLLM (CUDA/ROCm)
 - **GPU Auto-Download** — Automatically downloads the correct GPU-accelerated llama-server binary (Vulkan for Linux, CUDA for Windows, Metal for macOS) based on detected hardware
 - **HuggingFace Integration** — Search, download, and manage models from HuggingFace Hub with automatic mmproj download
-- **OpenAI-Compatible API Server** — Drop-in replacement for OpenAI API endpoints with multi-model support
+- **OpenAI & Anthropic-Compatible API Server** — Drop-in replacement for OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`) and **Anthropic (`/v1/messages` with streaming SSE, `thinking`, `tool_use`, and `x-api-key` auth)** so tools like Claude Code plug in natively
+- **SSD/NVMe Streaming & Lazy Tensor Loading** — Configurable `--load-mode` (`auto`, `mmap`, `mlock`, `mmap+mlock`, `dio` DirectIO, `none`) and `--lazy-mode` (`auto`, `on`, `off`) to run models larger than RAM/VRAM directly from NVMe
+- **Manual MoE Smart Offload & GPU Expert Cache** — Keep attention, KV cache, and shared experts on GPU while placing routed MoE experts in CPU RAM (`--cpu-moe` / `--n-cpu-moe N`) with an optional GPU hot-expert cache (`--moe-cache-mib`)
+- **Speculative Decoding (Draft, MTP & N-gram)** — Supports dedicated draft models (`auto` or explicit path), built-in Multi-Token Prediction (`draft-mtp`), and zero-VRAM N-gram modes (`ngram-cache`, `ngram-simple`, `ngram-mod`)
 - **Dedicated GGUF Embeddings** — Automatically detects embedding architectures, uses the model's trained context, and starts llama-server in embedding mode
 - **Clef Decision Models** — Load Clef GGUF models and answer typed questions via `POST /v1/systemone` (choice, score, noul); chat/completions are rejected with a clear error
 - **Reasoning/Thinking Mode** — Support for reasoning models (Qwen3.5, DeepSeek R1, etc.) with configurable thinking budget
@@ -351,6 +354,8 @@ Output formats:
 |----------|--------|-------------|
 | `/v1/chat/completions` | POST | Chat completions (with SSE streaming) |
 | `/v1/completions` | POST | Text completions (with SSE streaming) |
+| `/v1/responses` | POST | OpenAI Responses API (with SSE streaming) |
+| `/v1/messages` | POST | **Anthropic Messages API** (streaming SSE, `thinking`, `tool_use`, `x-api-key`) |
 | `/v1/embeddings` | POST | Text embeddings (OpenAI-compatible) |
 | `/v1/systemone` | POST | Clef / decision models (`state` + typed `questions`; proxied to llama-server) |
 | `/v1/models` | GET | List loaded models |
@@ -440,6 +445,24 @@ curl http://127.0.0.1:8080/v1/chat/completions \
     "model": "llama-2-7b-chat",
     "messages": [{"role": "user", "content": "Hello!"}],
     "stream": true
+  }'
+```
+
+### Using with Anthropic API / Claude Code (`/v1/messages`)
+
+```bash
+# Point Claude Code or any Anthropic SDK directly to Athenas Studio
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+export ANTHROPIC_API_KEY=local
+
+# Direct curl test
+curl http://127.0.0.1:8080/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: local" \
+  -d '{
+    "model": "MiniCPM5-15B-A2.5B-Q4_K_M",
+    "max_tokens": 512,
+    "messages": [{"role": "user", "content": "Hello!"}]
   }'
 ```
 
@@ -646,8 +669,13 @@ parallel_slots = 1              # parallel decoding slots (1=safe, 4=resilient b
 # draft_model = "auto"          # none/empty=off, "auto"=sibling dspark/dflash, or GGUF path
 draft_max_tokens = 4            # max tokens proposed per draft step
 draft_min_ctx = 512
-spec_mode = "none"              # none, ngram-cache, ngram-simple, ngram-mod (0 extra VRAM)
+spec_mode = "none"              # none, draft-mtp, ngram-cache, ngram-simple, ngram-mod
 prompt_cache_enabled = true     # persist KV prompt prefixes to disk (--slot-save-path + --cache-reuse)
+load_mode = "auto"              # auto, mmap, mlock, mmap+mlock, dio (DirectIO NVMe), none
+lazy_mode = "auto"              # auto, on, off (stream large tensors on demand from NVMe; requires mmap)
+moe_offload = "off"             # off, all-cpu (--cpu-moe), first-n-layers (--n-cpu-moe)
+moe_cpu_layers = 0              # first N MoE layers kept in CPU RAM when moe_offload = "first-n-layers"
+moe_cache_mib = 0               # GPU cache (MiB) for hot MoE experts kept on CPU (0 = disabled)
 auto_install_deps = false       # allow apt/dnf/pacman to install missing libs (libgomp, Vulkan)
 
 [server]
