@@ -2874,9 +2874,9 @@ impl TuiApp {
         if self.server_panel_state.auto_resource_limits {
             if let Some(est) = self.server_panel_state.estimate_selected_model_load() {
                 if !est.fits {
-                    let (resource, need, avail) = est
-                        .shortfall()
-                        .unwrap_or(("memory", est.ram_mb, est.ram_available_mb));
+                    let (resource, need, avail) =
+                        est.shortfall()
+                            .unwrap_or(("memory", est.ram_mb, est.ram_available_mb));
                     self.server_panel_state.phase = ServerPhase::Error;
                     self.server_panel_state.set_error(format!(
                         "Not enough {}: estimated need ~{:.1} GB, only {:.1} GB available. \
