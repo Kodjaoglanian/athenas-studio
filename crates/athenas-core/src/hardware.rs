@@ -582,8 +582,12 @@ fn detect_amd_gpus_linux() -> std::result::Result<Vec<GpuInfo>, ()> {
 
                 let name = value
                     .get("Card series")
+                    .or_else(|| value.get("Card Series"))
                     .or_else(|| value.get("Card model"))
+                    .or_else(|| value.get("Card Model"))
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or("AMD GPU")
                     .to_string();
 
@@ -617,7 +621,53 @@ fn detect_amd_gpus_linux() -> std::result::Result<Vec<GpuInfo>, ()> {
         }
     }
 
+    if !gpus.is_empty() {
+        let drm_gpus = detect_drm_gpus_linux(&[]);
+        enrich_rocm_gpus_from_drm(&mut gpus, &drm_gpus);
+    }
+
     Ok(gpus)
+}
+
+/// Enrich `rocm-smi` AMD GPU entries with Linux DRM sysfs data (`lspci` name,
+/// `is_apu` flag, and unified GTT memory pool).
+///
+/// On AMD APUs (e.g. Ryzen Barcelo / Phoenix / Strix), `rocm-smi` often omits
+/// `Card series`/`Card model` (falling back to `"AMD GPU"`) and reports only
+/// the dedicated UMA VRAM carveout (e.g. 2–4 GiB) without GTT. Enriching from
+/// DRM sysfs preserves the real PCI name and unified memory capacity so APU
+/// detection and OOM checks work identically with or without ROCm installed.
+#[cfg(any(test, target_os = "linux"))]
+fn enrich_rocm_gpus_from_drm(rocm_gpus: &mut [GpuInfo], drm_gpus: &[GpuInfo]) {
+    let drm_amd: Vec<&GpuInfo> = drm_gpus
+        .iter()
+        .filter(|g| g.vendor == GpuVendor::Amd)
+        .collect();
+
+    for (rocm_gpu, drm_gpu) in rocm_gpus.iter_mut().zip(drm_amd.iter()) {
+        let rocm_name_generic =
+            rocm_gpu.name.trim().is_empty() || rocm_gpu.name.eq_ignore_ascii_case("AMD GPU");
+        let drm_name_useful =
+            !drm_gpu.name.trim().is_empty() && !drm_gpu.name.eq_ignore_ascii_case("AMD GPU");
+
+        if drm_name_useful
+            && (rocm_name_generic || (!is_apu_name(&rocm_gpu.name) && is_apu_name(&drm_gpu.name)))
+        {
+            rocm_gpu.name = drm_gpu.name.clone();
+        }
+
+        if rocm_gpu.vram_total_mb == 0 && drm_gpu.vram_total_mb > 0 {
+            rocm_gpu.vram_total_mb = drm_gpu.vram_total_mb;
+            rocm_gpu.vram_used_mb = drm_gpu.vram_used_mb;
+        }
+
+        if rocm_gpu.gtt_total_mb == 0 && drm_gpu.gtt_total_mb > 0 {
+            rocm_gpu.gtt_total_mb = drm_gpu.gtt_total_mb;
+            rocm_gpu.gtt_used_mb = drm_gpu.gtt_used_mb;
+        }
+
+        rocm_gpu.is_apu = rocm_gpu.is_apu || drm_gpu.is_apu || is_apu_name(&rocm_gpu.name);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1253,5 +1303,78 @@ mod tests {
             gtt_used_mb: 6200,
         }]);
         assert_eq!(h.gpus[0].effective_gpu_memory_mb(), (23830, 9180));
+    }
+
+    #[test]
+    fn enrich_rocm_gpus_from_drm_identifies_apu_and_populates_gtt() {
+        // Simulates rocm-smi on an AMD Barcelo APU with a 3 GiB VRAM carveout:
+        // rocm-smi omits product name ("AMD GPU") and GTT, so is_apu starts false.
+        let mut rocm_gpus = vec![GpuInfo {
+            index: 0,
+            name: "AMD GPU".to_string(),
+            vendor: GpuVendor::Amd,
+            vram_total_mb: 3072,
+            vram_used_mb: 900,
+            driver_version: "ROCm".to_string(),
+            compute_capability: None,
+            is_apu: false,
+            gtt_total_mb: 0,
+            gtt_used_mb: 0,
+        }];
+        let drm_gpus = vec![GpuInfo {
+            index: 0,
+            name: "AMD Barcelo".to_string(),
+            vendor: GpuVendor::Amd,
+            vram_total_mb: 3072,
+            vram_used_mb: 900,
+            driver_version: "amdgpu".to_string(),
+            compute_capability: None,
+            is_apu: true,
+            gtt_total_mb: 20758,
+            gtt_used_mb: 150,
+        }];
+
+        enrich_rocm_gpus_from_drm(&mut rocm_gpus, &drm_gpus);
+
+        assert_eq!(rocm_gpus[0].name, "AMD Barcelo");
+        assert!(rocm_gpus[0].is_apu);
+        assert_eq!(rocm_gpus[0].gtt_total_mb, 20758);
+        assert_eq!(rocm_gpus[0].gtt_used_mb, 150);
+        assert_eq!(rocm_gpus[0].effective_gpu_memory_mb(), (23830, 1050));
+    }
+
+    #[test]
+    fn enrich_rocm_gpus_from_drm_keeps_discrete_gpu_non_apu() {
+        let mut rocm_gpus = vec![GpuInfo {
+            index: 0,
+            name: "Radeon RX 7900 XTX".to_string(),
+            vendor: GpuVendor::Amd,
+            vram_total_mb: 24576,
+            vram_used_mb: 512,
+            driver_version: "ROCm".to_string(),
+            compute_capability: None,
+            is_apu: false,
+            gtt_total_mb: 0,
+            gtt_used_mb: 0,
+        }];
+        let drm_gpus = vec![GpuInfo {
+            index: 0,
+            name: "AMD Navi 31".to_string(),
+            vendor: GpuVendor::Amd,
+            vram_total_mb: 24576,
+            vram_used_mb: 512,
+            driver_version: "amdgpu".to_string(),
+            compute_capability: None,
+            is_apu: false,
+            gtt_total_mb: 16384,
+            gtt_used_mb: 64,
+        }];
+
+        enrich_rocm_gpus_from_drm(&mut rocm_gpus, &drm_gpus);
+
+        assert_eq!(rocm_gpus[0].name, "Radeon RX 7900 XTX");
+        assert!(!rocm_gpus[0].is_apu);
+        // Discrete GPU effective memory stays dedicated VRAM, not VRAM + GTT
+        assert_eq!(rocm_gpus[0].effective_gpu_memory_mb(), (24576, 512));
     }
 }

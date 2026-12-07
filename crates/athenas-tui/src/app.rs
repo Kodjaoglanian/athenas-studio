@@ -2874,33 +2874,15 @@ impl TuiApp {
         if self.server_panel_state.auto_resource_limits {
             if let Some(est) = self.server_panel_state.estimate_selected_model_load() {
                 if !est.fits {
-                    // For APUs with full GPU offload, the bottleneck is system
-                    // RAM (unified memory), not dedicated VRAM
-                    let (need, avail) = if est.full_gpu_offload
-                        && est.vram_free_mb.unwrap_or(0) < est.vram_mb.unwrap_or(0)
-                    {
-                        // Show the larger of the two needs (vram vs ram)
-                        // and the relevant available memory
-                        let vram_need = est.vram_mb.unwrap_or(0);
-                        let ram_need = est.ram_mb;
-                        if vram_need > ram_need {
-                            (
-                                vram_need,
-                                est.ram_available_mb.max(est.vram_free_mb.unwrap_or(0)),
-                            )
-                        } else {
-                            (ram_need, est.ram_available_mb)
-                        }
-                    } else if est.full_gpu_offload {
-                        (est.vram_mb.unwrap_or(0), est.vram_free_mb.unwrap_or(0))
-                    } else {
-                        (est.ram_mb, est.ram_available_mb)
-                    };
+                    let (resource, need, avail) = est
+                        .shortfall()
+                        .unwrap_or(("memory", est.ram_mb, est.ram_available_mb));
                     self.server_panel_state.phase = ServerPhase::Error;
                     self.server_panel_state.set_error(format!(
-                        "Not enough memory: estimated need ~{:.1} GB, only {:.1} GB available. \
+                        "Not enough {}: estimated need ~{:.1} GB, only {:.1} GB available. \
                          Use a smaller model/quant, lower Context Size, or turn off \
                          Auto Resource Limits to override.",
+                        resource,
                         need as f64 / 1024.0,
                         avail as f64 / 1024.0,
                     ));

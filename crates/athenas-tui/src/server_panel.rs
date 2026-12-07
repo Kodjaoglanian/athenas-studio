@@ -509,10 +509,37 @@ pub struct LoadEstimate {
     pub partial_gpu_offload: bool,
     /// GPU layers setting the estimate is based on
     pub gpu_layers: i32,
+    /// Whether the target GPU is an APU (unified memory)
+    pub is_apu: bool,
     /// Whether the estimate fits in the available memory
     pub fits: bool,
     /// Whether it fits but with little headroom (>= 90% of available RAM)
     pub tight: bool,
+}
+
+impl LoadEstimate {
+    /// Identify the specific resource causing an OOM verdict:
+    /// `(resource_label, needed_mb, available_mb)`. Returns `None` if it fits.
+    pub fn shortfall(&self) -> Option<(&'static str, u64, u64)> {
+        if self.fits {
+            return None;
+        }
+        if let Some(vram_need) = self.vram_mb {
+            if self.is_apu {
+                if self.ram_available_mb > 0 && vram_need > self.ram_available_mb {
+                    return Some(("unified memory", vram_need, self.ram_available_mb));
+                }
+            } else if let Some(vram_free) = self.vram_free_mb {
+                if vram_free > 0 && vram_need > vram_free {
+                    return Some(("VRAM", vram_need, vram_free));
+                }
+            }
+        }
+        if self.ram_available_mb > 0 && self.ram_mb > self.ram_available_mb {
+            return Some(("RAM", self.ram_mb, self.ram_available_mb));
+        }
+        None
+    }
 }
 
 pub struct ServerPanelState {
@@ -1775,6 +1802,7 @@ impl ServerPanelState {
             full_gpu_offload,
             partial_gpu_offload,
             gpu_layers,
+            is_apu,
             fits,
             tight,
         })
@@ -2186,6 +2214,63 @@ mod tests {
         assert_eq!(est.vram_mb, Some(4096 + 256));
         assert!(est.ram_mb < est.model_size_mb); // host keeps only overhead
         assert!(est.fits);
+        assert_eq!(est.shortfall(), None);
+    }
+
+    #[test]
+    fn estimate_shortfall_reports_vram_for_discrete_gpu_and_fits_on_apu() {
+        // Discrete 3 GiB GPU with 20 GiB system RAM cannot fit a 7.5 GiB model
+        let mut discrete = test_state();
+        discrete.hardware.memory_total_mb = 28 * 1024;
+        discrete.hardware.memory_available_mb = 20 * 1024;
+        discrete.hardware.gpus.push(athenas_core::GpuInfo {
+            index: 0,
+            name: "Discrete GPU".to_string(),
+            vendor: athenas_core::hardware::GpuVendor::Amd,
+            vram_total_mb: 3072,
+            vram_used_mb: 900,
+            driver_version: "ROCm".to_string(),
+            compute_capability: None,
+            is_apu: false,
+            gtt_total_mb: 0,
+            gtt_used_mb: 0,
+        });
+        discrete.models = vec![test_model(7650)];
+        discrete.model_selected = 0;
+        discrete.gpu_layers = -1;
+        discrete.context_size = 62000;
+
+        let est = discrete.estimate_selected_model_load().unwrap();
+        assert!(!est.fits);
+        let (resource, need, avail) = est.shortfall().unwrap();
+        assert_eq!(resource, "VRAM");
+        assert!(need > avail);
+        assert_eq!(avail, 3072 - 900);
+
+        // Same 3 GiB VRAM carveout on an APU with 20 GiB unified RAM fits cleanly
+        let mut apu = test_state();
+        apu.hardware.memory_total_mb = 28 * 1024;
+        apu.hardware.memory_available_mb = 20 * 1024;
+        apu.hardware.gpus.push(athenas_core::GpuInfo {
+            index: 0,
+            name: "AMD Barcelo".to_string(),
+            vendor: athenas_core::hardware::GpuVendor::Amd,
+            vram_total_mb: 3072,
+            vram_used_mb: 900,
+            driver_version: "ROCm".to_string(),
+            compute_capability: None,
+            is_apu: true,
+            gtt_total_mb: 20758,
+            gtt_used_mb: 150,
+        });
+        apu.models = vec![test_model(7650)];
+        apu.model_selected = 0;
+        apu.gpu_layers = -1;
+        apu.context_size = 62000;
+
+        let apu_est = apu.estimate_selected_model_load().unwrap();
+        assert!(apu_est.fits);
+        assert_eq!(apu_est.shortfall(), None);
     }
 
     #[test]
