@@ -2628,7 +2628,11 @@ fn apply_reasoning_overrides(
     };
     body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": enable_thinking});
     if let Some(e) = effort {
-        body["reasoning_effort"] = serde_json::Value::String(e.to_string());
+        // "on" is an internal per-model profile sentinel to re-enable thinking
+        // without sending a non-standard `reasoning_effort` value to llama-server.
+        if !e.eq_ignore_ascii_case("on") {
+            body["reasoning_effort"] = serde_json::Value::String(e.to_string());
+        }
     }
 }
 
@@ -3015,6 +3019,11 @@ mod tests {
         apply_reasoning_overrides(&mut body3, true, None);
         assert_eq!(body3["chat_template_kwargs"]["enable_thinking"], true);
         assert!(body3.get("reasoning_effort").is_none());
+
+        let mut body4 = serde_json::json!({});
+        apply_reasoning_overrides(&mut body4, false, Some("on"));
+        assert_eq!(body4["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(body4.get("reasoning_effort").is_none());
     }
 
     #[test]

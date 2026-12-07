@@ -883,7 +883,6 @@ async fn execute_tool(name: &str, args: &Value, ctx: &McpContext) -> Result<Valu
                 || patch.flash_attention.is_some()
                 || patch.kv_cache_type.is_some()
                 || patch.parallel_slots.is_some()
-                || patch.reasoning_enabled.is_some()
                 || patch.reasoning_budget.is_some()
                 || patch.draft_model.is_some()
                 || patch.draft_max_tokens.is_some()
@@ -1002,6 +1001,11 @@ async fn execute_tool(name: &str, args: &Value, ctx: &McpContext) -> Result<Valu
                     };
                     let eff = profile.resolve(inference_defaults);
 
+                    let reasoning_effort = if !eff.reasoning_enabled || eff.reasoning_budget == 0 {
+                        Some("none".to_string())
+                    } else {
+                        Some("on".to_string())
+                    };
                     let req = ChatRequest {
                         model: resolved_id,
                         messages,
@@ -1009,6 +1013,7 @@ async fn execute_tool(name: &str, args: &Value, ctx: &McpContext) -> Result<Valu
                         top_p: Some(eff.top_p),
                         max_tokens: max_tokens.or(Some(eff.max_tokens)),
                         stream: false,
+                        reasoning_effort,
                         min_p: eff.min_p,
                         top_k: eff.top_k,
                         repeat_penalty: eff.repeat_penalty,

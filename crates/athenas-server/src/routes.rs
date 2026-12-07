@@ -5312,6 +5312,13 @@ fn apply_model_profile_to_chat_request(
     if req.max_tokens.is_none() {
         req.max_tokens = Some(eff.max_tokens);
     }
+    if req.reasoning_effort.is_none() {
+        if !eff.reasoning_enabled || eff.reasoning_budget == 0 {
+            req.reasoning_effort = Some("none".to_string());
+        } else {
+            req.reasoning_effort = Some("on".to_string());
+        }
+    }
     if let Some(ref sys) = eff.system_prompt {
         if !sys.trim().is_empty()
             && !req
@@ -5390,7 +5397,6 @@ async fn update_model_profile_endpoint(
         || patch.flash_attention.is_some()
         || patch.kv_cache_type.is_some()
         || patch.parallel_slots.is_some()
-        || patch.reasoning_enabled.is_some()
         || patch.reasoning_budget.is_some()
         || patch.draft_model.is_some()
         || patch.draft_max_tokens.is_some()

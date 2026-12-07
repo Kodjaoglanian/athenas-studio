@@ -2054,8 +2054,14 @@ impl ServerPanelState {
         config.inference.default_top_p = self.top_p;
         config.inference.default_min_p = self.min_p;
         config.inference.default_repeat_penalty = self.repeat_penalty;
-        config.inference.reasoning_enabled = self.reasoning_enabled;
-        config.inference.reasoning_budget = self.reasoning_budget;
+        // Keep reasoning_enabled / reasoning_budget scoped to the selected
+        // model's profile when a model is selected, so toggling thinking on
+        // one model in a multi-model setup does not overwrite the global
+        // default for other loaded models.
+        if self.selected_model_path().is_none() {
+            config.inference.reasoning_enabled = self.reasoning_enabled;
+            config.inference.reasoning_budget = self.reasoning_budget;
+        }
         config.inference.ram_reserve_mb = self.ram_reserve_mb;
         config.inference.cpu_reserve_cores = self.cpu_reserve_cores;
         config.inference.auto_resource_limits = self.auto_resource_limits;
