@@ -15,7 +15,8 @@ pub use hardware::{
     GpuMemorySample, HardwareDetector, HardwareInfo, ModelMemoryEstimate,
 };
 pub use model_profile::{
-    EffectiveModelProfile, KvCacheType, ModelProfile, ModelProfileStore, SpeculativeMode,
+    EffectiveModelProfile, KvCacheType, LazyMode, LoadMode, ModelProfile, ModelProfileStore,
+    MoeOffloadMode, SpeculativeMode,
 };
 pub use model_registry::{
     dir_size, fix_gguf_phantom_mtp, is_decision_architecture, is_draft_only_architecture,

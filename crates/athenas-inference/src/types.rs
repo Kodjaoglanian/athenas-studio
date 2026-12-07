@@ -299,6 +299,21 @@ pub struct ModelLoadConfig {
     /// Directory for persisted llama-server KV slots (auto-resolved if None).
     #[serde(default)]
     pub slot_save_path: Option<String>,
+    /// Model loading / SSD-NVMe I/O strategy (`auto`, `mmap`, `mlock`, `mmap+mlock`, `dio`, `none`).
+    #[serde(default)]
+    pub load_mode: athenas_core::LoadMode,
+    /// On-demand reading of large tensors from SSD/NVMe (`auto`, `on`, `off`; requires `mmap`).
+    #[serde(default)]
+    pub lazy_mode: athenas_core::LazyMode,
+    /// Manual MoE expert offload mode (`off`, `all-cpu`, `first-n-layers`).
+    #[serde(default)]
+    pub moe_offload: athenas_core::MoeOffloadMode,
+    /// Number of initial MoE layers kept on CPU when `moe_offload = first-n-layers`.
+    #[serde(default)]
+    pub moe_cpu_layers: u32,
+    /// GPU cache size (MiB) for hot MoE experts kept in CPU RAM (`--moe-cache-mib`, 0 = disabled).
+    #[serde(default)]
+    pub moe_cache_mib: u32,
     /// Model-level generation defaults (used when a request omits them).
     #[serde(default = "default_temperature")]
     pub default_temperature: f32,
@@ -401,6 +416,11 @@ impl ModelLoadConfig {
             spec_mode: eff.spec_mode,
             prompt_cache_enabled: eff.prompt_cache_enabled,
             slot_save_path,
+            load_mode: eff.load_mode,
+            lazy_mode: eff.lazy_mode,
+            moe_offload: eff.moe_offload,
+            moe_cpu_layers: eff.moe_cpu_layers,
+            moe_cache_mib: eff.moe_cache_mib,
             default_temperature: eff.temperature,
             default_top_p: eff.top_p,
             default_min_p: eff.min_p,
@@ -442,6 +462,11 @@ impl Default for ModelLoadConfig {
             spec_mode: athenas_core::SpeculativeMode::None,
             prompt_cache_enabled: true,
             slot_save_path: None,
+            load_mode: athenas_core::LoadMode::Auto,
+            lazy_mode: athenas_core::LazyMode::Auto,
+            moe_offload: athenas_core::MoeOffloadMode::Off,
+            moe_cpu_layers: 0,
+            moe_cache_mib: 0,
             default_temperature: 0.7,
             default_top_p: 0.9,
             default_min_p: None,

@@ -166,6 +166,11 @@ pub enum ConfigField {
     DraftMinCtx,
     SpecMode,
     PromptCacheEnabled,
+    LoadMode,
+    LazyMode,
+    MoeOffload,
+    MoeCpuLayers,
+    MoeCacheMib,
     // Vector store
     VectorStoreEnabled,
     VectorStoreMaxDocs,
@@ -232,6 +237,11 @@ impl ConfigField {
             ConfigField::DraftMinCtx,
             ConfigField::SpecMode,
             ConfigField::PromptCacheEnabled,
+            ConfigField::LoadMode,
+            ConfigField::LazyMode,
+            ConfigField::MoeOffload,
+            ConfigField::MoeCpuLayers,
+            ConfigField::MoeCacheMib,
             ConfigField::VectorStoreEnabled,
             ConfigField::VectorStoreMaxDocs,
             ConfigField::VectorStoreTopK,
@@ -293,6 +303,11 @@ impl ConfigField {
             ConfigField::DraftMinCtx => "Draft Min Ctx",
             ConfigField::SpecMode => "Speculative Mode",
             ConfigField::PromptCacheEnabled => "Prompt Disk Cache",
+            ConfigField::LoadMode => "Model Load Mode",
+            ConfigField::LazyMode => "NVMe Lazy Loading",
+            ConfigField::MoeOffload => "MoE Offload",
+            ConfigField::MoeCpuLayers => "MoE CPU Layers",
+            ConfigField::MoeCacheMib => "MoE GPU Cache (MiB)",
             ConfigField::VectorStoreEnabled => "Vector Store",
             ConfigField::VectorStoreMaxDocs => "VS Max Documents",
             ConfigField::VectorStoreTopK => "VS Default Top-K",
@@ -353,7 +368,12 @@ impl ConfigField {
             | ConfigField::DraftMaxTokens
             | ConfigField::DraftMinCtx
             | ConfigField::SpecMode
-            | ConfigField::PromptCacheEnabled => "ADVANCED",
+            | ConfigField::PromptCacheEnabled
+            | ConfigField::LoadMode
+            | ConfigField::LazyMode
+            | ConfigField::MoeOffload
+            | ConfigField::MoeCpuLayers
+            | ConfigField::MoeCacheMib => "ADVANCED",
             ConfigField::VectorStoreEnabled
             | ConfigField::VectorStoreMaxDocs
             | ConfigField::VectorStoreTopK => "VECTOR STORE",
@@ -462,7 +482,12 @@ impl ConfigField {
             | ConfigField::DraftMaxTokens
             | ConfigField::DraftMinCtx
             | ConfigField::SpecMode
-            | ConfigField::PromptCacheEnabled => ServerSubTab::Advanced,
+            | ConfigField::PromptCacheEnabled
+            | ConfigField::LoadMode
+            | ConfigField::LazyMode
+            | ConfigField::MoeOffload
+            | ConfigField::MoeCpuLayers
+            | ConfigField::MoeCacheMib => ServerSubTab::Advanced,
             ConfigField::VectorStoreEnabled
             | ConfigField::VectorStoreMaxDocs
             | ConfigField::VectorStoreTopK => ServerSubTab::RagCache,
@@ -600,6 +625,11 @@ pub struct ServerPanelState {
     pub draft_min_ctx: u32,
     pub spec_mode: athenas_core::SpeculativeMode,
     pub prompt_cache_enabled: bool,
+    pub load_mode: athenas_core::LoadMode,
+    pub lazy_mode: athenas_core::LazyMode,
+    pub moe_offload: athenas_core::MoeOffloadMode,
+    pub moe_cpu_layers: u32,
+    pub moe_cache_mib: u32,
     /// Pass-through from config — allows auto-installing system deps
     /// (libgomp, Vulkan loader) via the OS package manager.
     pub auto_install_deps: bool,
@@ -709,6 +739,11 @@ impl ServerPanelState {
             draft_min_ctx: config.inference.draft_min_ctx,
             spec_mode: config.inference.spec_mode,
             prompt_cache_enabled: config.inference.prompt_cache_enabled,
+            load_mode: config.inference.load_mode,
+            lazy_mode: config.inference.lazy_mode,
+            moe_offload: config.inference.moe_offload,
+            moe_cpu_layers: config.inference.moe_cpu_layers,
+            moe_cache_mib: config.inference.moe_cache_mib,
             auto_install_deps: config.inference.auto_install_deps,
             vs_enabled: config.server.vector_store.enabled,
             vs_max_documents: config.server.vector_store.max_documents,
@@ -829,6 +864,11 @@ impl ServerPanelState {
         self.draft_min_ctx = config.inference.draft_min_ctx;
         self.spec_mode = config.inference.spec_mode;
         self.prompt_cache_enabled = config.inference.prompt_cache_enabled;
+        self.load_mode = config.inference.load_mode;
+        self.lazy_mode = config.inference.lazy_mode;
+        self.moe_offload = config.inference.moe_offload;
+        self.moe_cpu_layers = config.inference.moe_cpu_layers;
+        self.moe_cache_mib = config.inference.moe_cache_mib;
         self.vs_enabled = config.server.vector_store.enabled;
         self.vs_max_documents = config.server.vector_store.max_documents;
         self.vs_top_k = config.server.vector_store.default_top_k;
@@ -1029,6 +1069,17 @@ impl ServerPanelState {
             ConfigField::DraftMinCtx => self.draft_min_ctx.to_string(),
             ConfigField::SpecMode => format!("◀ {} ▶", self.spec_mode),
             ConfigField::PromptCacheEnabled => on_off(self.prompt_cache_enabled),
+            ConfigField::LoadMode => format!("◀ {} ▶", self.load_mode),
+            ConfigField::LazyMode => format!("◀ {} ▶", self.lazy_mode),
+            ConfigField::MoeOffload => format!("◀ {} ▶", self.moe_offload),
+            ConfigField::MoeCpuLayers => self.moe_cpu_layers.to_string(),
+            ConfigField::MoeCacheMib => {
+                if self.moe_cache_mib == 0 {
+                    "0 (off)".to_string()
+                } else {
+                    format!("{} MiB", self.moe_cache_mib)
+                }
+            }
             ConfigField::VectorStoreEnabled => on_off(self.vs_enabled),
             ConfigField::VectorStoreMaxDocs => {
                 if self.vs_max_documents == 0 {
@@ -1168,10 +1219,25 @@ impl ServerPanelState {
             }
             ConfigField::DraftMinCtx => "Minimum context size for draft model",
             ConfigField::SpecMode => {
-                "Left/Right: model-free speculative decoding (ngram-cache accelerates code edits)"
+                "Left/Right: draft-mtp (built-in MTP) or ngram-* (model-free speculative decoding)"
             }
             ConfigField::PromptCacheEnabled => {
                 "Persist KV prefix cache to disk (--slot-save-path + --cache-reuse)"
+            }
+            ConfigField::LoadMode => {
+                "Left/Right: auto, mmap, mlock, mmap+mlock, dio (DirectIO NVMe), none"
+            }
+            ConfigField::LazyMode => {
+                "Left/Right: stream large tensors on demand from SSD/NVMe (requires mmap)"
+            }
+            ConfigField::MoeOffload => {
+                "Left/Right: off, all-cpu (--cpu-moe), first-n-layers (--n-cpu-moe)"
+            }
+            ConfigField::MoeCpuLayers => {
+                "First N MoE layers kept in CPU RAM when MoE Offload = first-n-layers"
+            }
+            ConfigField::MoeCacheMib => {
+                "GPU cache (MiB) for hot MoE experts kept on CPU (0 = off, --moe-cache-mib)"
             }
             ConfigField::VectorStoreEnabled => "Enable integrated vector store for RAG",
             ConfigField::VectorStoreMaxDocs => "Max documents (0 = unlimited)",
@@ -1212,6 +1278,11 @@ impl ServerPanelState {
             ConfigField::DraftMinCtx => self.draft_min_ctx.to_string(),
             ConfigField::KvCacheType => self.kv_cache_type.to_string(),
             ConfigField::SpecMode => self.spec_mode.to_string(),
+            ConfigField::LoadMode => self.load_mode.to_string(),
+            ConfigField::LazyMode => self.lazy_mode.to_string(),
+            ConfigField::MoeOffload => self.moe_offload.to_string(),
+            ConfigField::MoeCpuLayers => self.moe_cpu_layers.to_string(),
+            ConfigField::MoeCacheMib => self.moe_cache_mib.to_string(),
             ConfigField::MinP => self.min_p.map(|v| v.to_string()).unwrap_or_default(),
             ConfigField::RepeatPenalty => self
                 .repeat_penalty
@@ -1477,8 +1548,37 @@ impl ServerPanelState {
             ConfigField::SpecMode => {
                 self.spec_mode =
                     athenas_core::SpeculativeMode::from_str_loose(&value).ok_or_else(|| {
-                        "Must be: none, ngram-cache, ngram-simple, or ngram-mod".to_string()
+                        "Must be: none, draft-mtp, ngram-cache, ngram-simple, or ngram-mod"
+                            .to_string()
                     })?;
+            }
+            ConfigField::LoadMode => {
+                self.load_mode =
+                    athenas_core::LoadMode::from_str_loose(&value).ok_or_else(|| {
+                        "Must be: auto, mmap, mlock, mmap+mlock, dio, or none".to_string()
+                    })?;
+            }
+            ConfigField::LazyMode => {
+                self.lazy_mode = athenas_core::LazyMode::from_str_loose(&value)
+                    .ok_or_else(|| "Must be: auto, on, or off".to_string())?;
+            }
+            ConfigField::MoeOffload => {
+                self.moe_offload = athenas_core::MoeOffloadMode::from_str_loose(&value)
+                    .ok_or_else(|| "Must be: off, all-cpu, or first-n-layers".to_string())?;
+            }
+            ConfigField::MoeCpuLayers => {
+                let n = value.parse::<u32>().map_err(|_| "Must be 0-512")?;
+                if n > 512 {
+                    return Err("Must be 0-512".to_string());
+                }
+                self.moe_cpu_layers = n;
+            }
+            ConfigField::MoeCacheMib => {
+                let n = value.parse::<u32>().map_err(|_| "Must be 0-131072 MiB")?;
+                if n > 131_072 {
+                    return Err("Must be 0-131072 MiB".to_string());
+                }
+                self.moe_cache_mib = n;
             }
             ConfigField::VectorStoreMaxDocs => {
                 self.vs_max_documents = value
@@ -1584,6 +1684,21 @@ impl ServerPanelState {
         self.spec_mode
     }
 
+    pub fn cycle_load_mode(&mut self, forward: bool) -> athenas_core::LoadMode {
+        self.load_mode = self.load_mode.cycle(forward);
+        self.load_mode
+    }
+
+    pub fn cycle_lazy_mode(&mut self, forward: bool) -> athenas_core::LazyMode {
+        self.lazy_mode = self.lazy_mode.cycle(forward);
+        self.lazy_mode
+    }
+
+    pub fn cycle_moe_offload(&mut self, forward: bool) -> athenas_core::MoeOffloadMode {
+        self.moe_offload = self.moe_offload.cycle(forward);
+        self.moe_offload
+    }
+
     /// Build a `ModelProfile` snapshot from the panel's current per-model settings.
     pub fn build_selected_model_profile(&self) -> athenas_core::ModelProfile {
         athenas_core::ModelProfile {
@@ -1604,6 +1719,11 @@ impl ServerPanelState {
             draft_max_tokens: Some(self.draft_max_tokens),
             spec_mode: Some(self.spec_mode),
             prompt_cache_enabled: Some(self.prompt_cache_enabled),
+            load_mode: Some(self.load_mode),
+            lazy_mode: Some(self.lazy_mode),
+            moe_offload: Some(self.moe_offload),
+            moe_cpu_layers: Some(self.moe_cpu_layers),
+            moe_cache_mib: Some(self.moe_cache_mib),
             temperature: Some(self.temperature),
             top_p: Some(self.top_p),
             min_p: self.min_p,
@@ -1643,6 +1763,11 @@ impl ServerPanelState {
         self.draft_max_tokens = eff.draft_max_tokens;
         self.spec_mode = eff.spec_mode;
         self.prompt_cache_enabled = eff.prompt_cache_enabled;
+        self.load_mode = eff.load_mode;
+        self.lazy_mode = eff.lazy_mode;
+        self.moe_offload = eff.moe_offload;
+        self.moe_cpu_layers = eff.moe_cpu_layers;
+        self.moe_cache_mib = eff.moe_cache_mib;
         self.temperature = eff.temperature;
         self.top_p = eff.top_p;
         self.min_p = eff.min_p;
@@ -1887,6 +2012,11 @@ impl ServerPanelState {
             spec_mode: self.spec_mode,
             prompt_cache_enabled: self.prompt_cache_enabled,
             slot_save_path,
+            load_mode: self.load_mode,
+            lazy_mode: self.lazy_mode,
+            moe_offload: self.moe_offload,
+            moe_cpu_layers: self.moe_cpu_layers,
+            moe_cache_mib: self.moe_cache_mib,
             default_temperature: self.temperature,
             default_top_p: self.top_p,
             default_min_p: self.min_p,
@@ -1948,6 +2078,11 @@ impl ServerPanelState {
         config.inference.draft_min_ctx = self.draft_min_ctx;
         config.inference.spec_mode = self.spec_mode;
         config.inference.prompt_cache_enabled = self.prompt_cache_enabled;
+        config.inference.load_mode = self.load_mode;
+        config.inference.lazy_mode = self.lazy_mode;
+        config.inference.moe_offload = self.moe_offload;
+        config.inference.moe_cpu_layers = self.moe_cpu_layers;
+        config.inference.moe_cache_mib = self.moe_cache_mib;
         config.server.vector_store.enabled = self.vs_enabled;
         config.server.vector_store.max_documents = self.vs_max_documents;
         config.server.vector_store.default_top_k = self.vs_top_k;

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::errors::{AthenasError, Result};
-use crate::model_profile::{KvCacheType, SpeculativeMode};
+use crate::model_profile::{KvCacheType, LazyMode, LoadMode, MoeOffloadMode, SpeculativeMode};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -101,6 +101,21 @@ pub struct InferenceConfig {
     /// Persist and reuse prompt KV prefixes on disk (`--slot-save-path` + `--cache-reuse`).
     #[serde(default = "default_true")]
     pub prompt_cache_enabled: bool,
+    /// Model loading / SSD-NVMe I/O strategy (`auto`, `mmap`, `mlock`, `mmap+mlock`, `dio`, `none`).
+    #[serde(default)]
+    pub load_mode: LoadMode,
+    /// On-demand reading of large tensors from SSD/NVMe (`auto`, `on`, `off`; requires `mmap`).
+    #[serde(default)]
+    pub lazy_mode: LazyMode,
+    /// Manual MoE expert offload mode (`off`, `all-cpu`, `first-n-layers`).
+    #[serde(default)]
+    pub moe_offload: MoeOffloadMode,
+    /// Number of initial MoE layers whose experts stay in CPU RAM when `moe_offload = first-n-layers`.
+    #[serde(default)]
+    pub moe_cpu_layers: u32,
+    /// GPU cache size (MiB) for hot MoE experts offloaded to CPU (`--moe-cache-mib`, 0 = disabled).
+    #[serde(default)]
+    pub moe_cache_mib: u32,
 }
 
 fn default_ubatch_size_cfg() -> u32 {
@@ -433,6 +448,11 @@ impl Default for AppConfig {
                 draft_min_ctx: 512,
                 spec_mode: SpeculativeMode::None,
                 prompt_cache_enabled: true,
+                load_mode: LoadMode::Auto,
+                lazy_mode: LazyMode::Auto,
+                moe_offload: MoeOffloadMode::Off,
+                moe_cpu_layers: 0,
+                moe_cache_mib: 0,
             },
             server: ServerConfig {
                 default_host: "127.0.0.1".to_string(),

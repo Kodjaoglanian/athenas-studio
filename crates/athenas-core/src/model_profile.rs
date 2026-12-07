@@ -59,13 +59,15 @@ impl std::fmt::Display for KvCacheType {
     }
 }
 
-/// Model-free speculative decoding mode (`--spec-type ngram-*`), requiring
-/// zero extra VRAM and accelerating repetitive code edits/refactors/summaries.
+/// Speculative decoding mode (`--spec-type`), including built-in MTP
+/// (`draft-mtp`, for GGUFs with Multi-Token Prediction weights) and
+/// model-free n-gram modes (`ngram-*`, zero extra VRAM).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SpeculativeMode {
     #[default]
     None,
+    DraftMtp,
     NgramCache,
     NgramSimple,
     NgramMod,
@@ -75,6 +77,7 @@ impl SpeculativeMode {
     pub fn as_llama_arg(self) -> Option<&'static str> {
         match self {
             SpeculativeMode::None => None,
+            SpeculativeMode::DraftMtp => Some("draft-mtp"),
             SpeculativeMode::NgramCache => Some("ngram-cache"),
             SpeculativeMode::NgramSimple => Some("ngram-simple"),
             SpeculativeMode::NgramMod => Some("ngram-mod"),
@@ -84,6 +87,7 @@ impl SpeculativeMode {
     pub fn from_str_loose(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "none" | "off" => Some(Self::None),
+            "draft-mtp" | "draft_mtp" | "mtp" => Some(Self::DraftMtp),
             "ngram-cache" | "ngram_cache" => Some(Self::NgramCache),
             "ngram-simple" | "ngram_simple" => Some(Self::NgramSimple),
             "ngram-mod" | "ngram_mod" => Some(Self::NgramMod),
@@ -92,8 +96,9 @@ impl SpeculativeMode {
     }
 
     pub fn cycle(self, forward: bool) -> Self {
-        const ALL: [SpeculativeMode; 4] = [
+        const ALL: [SpeculativeMode; 5] = [
             SpeculativeMode::None,
+            SpeculativeMode::DraftMtp,
             SpeculativeMode::NgramCache,
             SpeculativeMode::NgramSimple,
             SpeculativeMode::NgramMod,
@@ -116,6 +121,195 @@ impl std::fmt::Display for SpeculativeMode {
             Some(arg) => f.write_str(arg),
             None => f.write_str("none"),
         }
+    }
+}
+
+/// Model loading / SSD-NVMe I/O strategy (`--load-mode`).
+///
+/// - `Auto`: llama.cpp default (`mmap` when supported)
+/// - `Mmap`: memory-map weights directly from SSD/NVMe (cold pages stay on disk)
+/// - `Mlock`: pin weights in RAM without swap
+/// - `MmapMlock`: `mmap` + pin in RAM
+/// - `DirectIo`: DirectIO (`dio`) from NVMe bypassing OS page cache
+/// - `None`: plain buffered read into RAM
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LoadMode {
+    #[default]
+    Auto,
+    Mmap,
+    Mlock,
+    #[serde(rename = "mmap+mlock")]
+    MmapMlock,
+    #[serde(rename = "dio")]
+    DirectIo,
+    None,
+}
+
+impl LoadMode {
+    pub fn as_llama_arg(self) -> Option<&'static str> {
+        match self {
+            LoadMode::Auto => None,
+            LoadMode::Mmap => Some("mmap"),
+            LoadMode::Mlock => Some("mlock"),
+            LoadMode::MmapMlock => Some("mmap+mlock"),
+            LoadMode::DirectIo => Some("dio"),
+            LoadMode::None => Some("none"),
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "mmap" => Some(Self::Mmap),
+            "mlock" => Some(Self::Mlock),
+            "mmap+mlock" | "mmap_mlock" => Some(Self::MmapMlock),
+            "dio" | "direct-io" | "direct_io" | "directio" => Some(Self::DirectIo),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub fn cycle(self, forward: bool) -> Self {
+        const ALL: [LoadMode; 6] = [
+            LoadMode::Auto,
+            LoadMode::Mmap,
+            LoadMode::Mlock,
+            LoadMode::MmapMlock,
+            LoadMode::DirectIo,
+            LoadMode::None,
+        ];
+        let idx = ALL.iter().position(|&m| m == self).unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % ALL.len()
+        } else if idx == 0 {
+            ALL.len() - 1
+        } else {
+            idx - 1
+        };
+        ALL[next]
+    }
+}
+
+impl std::fmt::Display for LoadMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.as_llama_arg() {
+            Some(arg) => f.write_str(arg),
+            None => f.write_str("auto"),
+        }
+    }
+}
+
+/// On-demand tensor reading from SSD/NVMe (`--lazy-mode`, requires `mmap`).
+/// Allows running models larger than RAM by streaming large cold tensors
+/// (such as per-layer embeddings) directly from disk on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LazyMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl LazyMode {
+    pub fn as_llama_arg(self) -> Option<&'static str> {
+        match self {
+            LazyMode::Auto => None,
+            LazyMode::On => Some("on"),
+            LazyMode::Off => Some("off"),
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "on" | "true" | "1" => Some(Self::On),
+            "off" | "false" | "0" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn cycle(self, forward: bool) -> Self {
+        const ALL: [LazyMode; 3] = [LazyMode::Auto, LazyMode::On, LazyMode::Off];
+        let idx = ALL.iter().position(|&m| m == self).unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % ALL.len()
+        } else if idx == 0 {
+            ALL.len() - 1
+        } else {
+            idx - 1
+        };
+        ALL[next]
+    }
+}
+
+impl std::fmt::Display for LazyMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.as_llama_arg() {
+            Some(arg) => f.write_str(arg),
+            None => f.write_str("auto"),
+        }
+    }
+}
+
+/// Manual Mixture-of-Experts (MoE) offload mode (`--cpu-moe` / `--n-cpu-moe`).
+/// Keeps attention + KV cache + shared experts on GPU while placing routed
+/// MoE expert weights in CPU RAM (optionally backed by a GPU hot-expert cache
+/// via `moe_cache_mib`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MoeOffloadMode {
+    /// Disabled — let llama.cpp place MoE layers normally via `gpu_layers`.
+    #[default]
+    Off,
+    /// Keep all routed MoE expert weights in CPU RAM (`--cpu-moe`).
+    AllCpu,
+    /// Keep routed MoE expert weights of the first `moe_cpu_layers` layers in CPU RAM (`--n-cpu-moe N`).
+    FirstNLayers,
+}
+
+impl MoeOffloadMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MoeOffloadMode::Off => "off",
+            MoeOffloadMode::AllCpu => "all-cpu",
+            MoeOffloadMode::FirstNLayers => "first-n-layers",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "none" => Some(Self::Off),
+            "all-cpu" | "all_cpu" | "cpu" | "cpu-moe" => Some(Self::AllCpu),
+            "first-n-layers" | "first_n_layers" | "partial" | "n-cpu-moe" => {
+                Some(Self::FirstNLayers)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn cycle(self, forward: bool) -> Self {
+        const ALL: [MoeOffloadMode; 3] = [
+            MoeOffloadMode::Off,
+            MoeOffloadMode::AllCpu,
+            MoeOffloadMode::FirstNLayers,
+        ];
+        let idx = ALL.iter().position(|&m| m == self).unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % ALL.len()
+        } else if idx == 0 {
+            ALL.len() - 1
+        } else {
+            idx - 1
+        };
+        ALL[next]
+    }
+}
+
+impl std::fmt::Display for MoeOffloadMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -150,6 +344,16 @@ pub struct ModelProfile {
     pub spec_mode: Option<SpeculativeMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_mode: Option<LoadMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lazy_mode: Option<LazyMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe_offload: Option<MoeOffloadMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe_cpu_layers: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe_cache_mib: Option<u32>,
 
     // ── Generation / sampler defaults (hot-updatable without reloading) ──
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,6 +393,11 @@ pub struct EffectiveModelProfile {
     pub draft_max_tokens: u32,
     pub spec_mode: SpeculativeMode,
     pub prompt_cache_enabled: bool,
+    pub load_mode: LoadMode,
+    pub lazy_mode: LazyMode,
+    pub moe_offload: MoeOffloadMode,
+    pub moe_cpu_layers: u32,
+    pub moe_cache_mib: u32,
     pub temperature: f32,
     pub top_p: f32,
     pub min_p: Option<f32>,
@@ -227,6 +436,11 @@ impl ModelProfile {
             prompt_cache_enabled: self
                 .prompt_cache_enabled
                 .unwrap_or(global.prompt_cache_enabled),
+            load_mode: self.load_mode.unwrap_or(global.load_mode),
+            lazy_mode: self.lazy_mode.unwrap_or(global.lazy_mode),
+            moe_offload: self.moe_offload.unwrap_or(global.moe_offload),
+            moe_cpu_layers: self.moe_cpu_layers.unwrap_or(global.moe_cpu_layers),
+            moe_cache_mib: self.moe_cache_mib.unwrap_or(global.moe_cache_mib),
             temperature: self.temperature.unwrap_or(global.default_temperature),
             top_p: self.top_p.unwrap_or(global.default_top_p),
             min_p: self.min_p.or(global.default_min_p),
@@ -279,6 +493,21 @@ impl ModelProfile {
         }
         if patch.prompt_cache_enabled.is_some() {
             self.prompt_cache_enabled = patch.prompt_cache_enabled;
+        }
+        if patch.load_mode.is_some() {
+            self.load_mode = patch.load_mode;
+        }
+        if patch.lazy_mode.is_some() {
+            self.lazy_mode = patch.lazy_mode;
+        }
+        if patch.moe_offload.is_some() {
+            self.moe_offload = patch.moe_offload;
+        }
+        if patch.moe_cpu_layers.is_some() {
+            self.moe_cpu_layers = patch.moe_cpu_layers;
+        }
+        if patch.moe_cache_mib.is_some() {
+            self.moe_cache_mib = patch.moe_cache_mib;
         }
         if patch.temperature.is_some() {
             self.temperature = patch.temperature;
@@ -491,5 +720,58 @@ mod tests {
         assert!(store.delete("MiniCPM5-15B-A2.5B-Q4_K_M").unwrap());
         assert!(store.load("MiniCPM5-15B-A2.5B-Q4_K_M").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_mtp_and_moe_enums_parse_cycle_and_resolve() {
+        assert_eq!(
+            SpeculativeMode::from_str_loose("mtp"),
+            Some(SpeculativeMode::DraftMtp)
+        );
+        assert_eq!(SpeculativeMode::DraftMtp.as_llama_arg(), Some("draft-mtp"));
+        assert_eq!(SpeculativeMode::None.cycle(true), SpeculativeMode::DraftMtp);
+
+        assert_eq!(LoadMode::from_str_loose("dio"), Some(LoadMode::DirectIo));
+        assert_eq!(LoadMode::DirectIo.as_llama_arg(), Some("dio"));
+        assert_eq!(LoadMode::Auto.as_llama_arg(), None);
+
+        assert_eq!(LazyMode::from_str_loose("on"), Some(LazyMode::On));
+        assert_eq!(LazyMode::On.as_llama_arg(), Some("on"));
+
+        assert_eq!(
+            MoeOffloadMode::from_str_loose("all-cpu"),
+            Some(MoeOffloadMode::AllCpu)
+        );
+        assert_eq!(
+            MoeOffloadMode::from_str_loose("first-n-layers"),
+            Some(MoeOffloadMode::FirstNLayers)
+        );
+
+        let global = crate::AppConfig::default().inference;
+        let mut p = ModelProfile {
+            load_mode: Some(LoadMode::DirectIo),
+            lazy_mode: Some(LazyMode::On),
+            moe_offload: Some(MoeOffloadMode::FirstNLayers),
+            moe_cpu_layers: Some(16),
+            moe_cache_mib: Some(4096),
+            spec_mode: Some(SpeculativeMode::DraftMtp),
+            ..Default::default()
+        };
+        let eff = p.resolve(&global);
+        assert_eq!(eff.load_mode, LoadMode::DirectIo);
+        assert_eq!(eff.lazy_mode, LazyMode::On);
+        assert_eq!(eff.moe_offload, MoeOffloadMode::FirstNLayers);
+        assert_eq!(eff.moe_cpu_layers, 16);
+        assert_eq!(eff.moe_cache_mib, 4096);
+        assert_eq!(eff.spec_mode, SpeculativeMode::DraftMtp);
+
+        p.merge_patch(ModelProfile {
+            moe_offload: Some(MoeOffloadMode::AllCpu),
+            moe_cache_mib: Some(2048),
+            ..Default::default()
+        });
+        assert_eq!(p.moe_offload, Some(MoeOffloadMode::AllCpu));
+        assert_eq!(p.moe_cache_mib, Some(2048));
+        assert_eq!(p.moe_cpu_layers, Some(16));
     }
 }

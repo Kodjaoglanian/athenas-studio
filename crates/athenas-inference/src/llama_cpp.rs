@@ -131,6 +131,11 @@ fn add_batch_args(
 #[derive(Debug, Clone, Copy, Default)]
 struct LlamaServerCaps {
     supports_load_mode: bool,
+    supports_dio: bool,
+    supports_lazy_mode: bool,
+    supports_cpu_moe: bool,
+    supports_n_cpu_moe: bool,
+    supports_moe_cache_mib: bool,
     supports_spec_draft: bool,
     supports_spec_type: bool,
     supports_no_mtp: bool,
@@ -143,6 +148,11 @@ impl LlamaServerCaps {
     fn from_help_text(help_text: &str) -> Self {
         Self {
             supports_load_mode: help_text.contains("--load-mode"),
+            supports_dio: help_text.contains("- dio:"),
+            supports_lazy_mode: help_text.contains("--lazy-mode"),
+            supports_cpu_moe: help_text.contains("--cpu-moe"),
+            supports_n_cpu_moe: help_text.contains("--n-cpu-moe"),
+            supports_moe_cache_mib: help_text.contains("--moe-cache-mib"),
             supports_spec_draft: help_text.contains("--spec-draft-n-max"),
             supports_spec_type: help_text.contains("--spec-type"),
             supports_no_mtp: help_text.contains("--no-mtp"),
@@ -150,6 +160,111 @@ impl LlamaServerCaps {
                 && help_text.contains("--cache-type-v"),
             supports_slot_save_path: help_text.contains("--slot-save-path"),
             supports_cache_reuse: help_text.contains("--cache-reuse"),
+        }
+    }
+}
+
+/// Append SSD/NVMe loading (`--load-mode`, `--lazy-mode`) and manual MoE
+/// offload (`--cpu-moe`, `--n-cpu-moe`, `--moe-cache-mib`) flags to `cmd`,
+/// guarding every flag behind `LlamaServerCaps` so older binaries never fail.
+fn add_storage_and_moe_args(
+    cmd: &mut tokio::process::Command,
+    config: &ModelLoadConfig,
+    caps: LlamaServerCaps,
+) {
+    use athenas_core::{LazyMode, LoadMode, MoeOffloadMode};
+
+    // Resolve effective load mode: explicit `config.load_mode` takes priority
+    // over the legacy `use_mmap` / `use_mlock` booleans.
+    let effective_load_mode = match config.load_mode {
+        LoadMode::Auto => match (config.use_mmap, config.use_mlock) {
+            (true, false) => LoadMode::Auto,
+            (true, true) => LoadMode::MmapMlock,
+            (false, true) => LoadMode::Mlock,
+            (false, false) => LoadMode::None,
+        },
+        explicit => explicit,
+    };
+
+    let mmap_active = matches!(
+        effective_load_mode,
+        LoadMode::Auto | LoadMode::Mmap | LoadMode::MmapMlock
+    );
+
+    if let Some(mut mode_arg) = effective_load_mode.as_llama_arg() {
+        if effective_load_mode == LoadMode::DirectIo && !caps.supports_dio {
+            warn!("DirectIO (--load-mode dio) not supported by this llama-server; falling back to mmap");
+            mode_arg = "mmap";
+        }
+        if caps.supports_load_mode {
+            info!("Model load mode: {}", mode_arg);
+            cmd.arg("--load-mode").arg(mode_arg);
+        } else {
+            match effective_load_mode {
+                LoadMode::None | LoadMode::Mlock => {
+                    cmd.arg("--no-mmap");
+                }
+                _ => {}
+            }
+            if matches!(effective_load_mode, LoadMode::Mlock | LoadMode::MmapMlock) {
+                cmd.arg("--mlock");
+            }
+        }
+    }
+
+    // On-demand SSD/NVMe tensor reading (--lazy-mode) requires mmap.
+    if let Some(lazy_arg) = config.lazy_mode.as_llama_arg() {
+        if caps.supports_lazy_mode {
+            if config.lazy_mode == LazyMode::On && !mmap_active {
+                warn!(
+                    "Ignoring --lazy-mode on because load_mode={} does not use mmap",
+                    effective_load_mode
+                );
+            } else {
+                info!("Lazy NVMe tensor loading: {}", lazy_arg);
+                cmd.arg("--lazy-mode").arg(lazy_arg);
+            }
+        }
+    }
+
+    // Manual MoE expert offload (keeps attention/KV/shared experts on GPU
+    // while placing routed MoE experts in CPU RAM, with optional GPU cache).
+    match config.moe_offload {
+        MoeOffloadMode::Off => {}
+        MoeOffloadMode::AllCpu => {
+            if caps.supports_cpu_moe {
+                info!("MoE offload enabled: all routed experts in CPU RAM (--cpu-moe)");
+                cmd.arg("--cpu-moe");
+            } else {
+                warn!("--cpu-moe not supported by this llama-server binary");
+            }
+        }
+        MoeOffloadMode::FirstNLayers => {
+            if config.moe_cpu_layers > 0 {
+                if caps.supports_n_cpu_moe {
+                    info!(
+                        "MoE offload enabled: first {} layers' routed experts in CPU RAM (--n-cpu-moe)",
+                        config.moe_cpu_layers
+                    );
+                    cmd.arg("--n-cpu-moe")
+                        .arg(config.moe_cpu_layers.to_string());
+                } else {
+                    warn!("--n-cpu-moe not supported by this llama-server binary");
+                }
+            }
+        }
+    }
+
+    if config.moe_offload != MoeOffloadMode::Off && config.moe_cache_mib > 0 {
+        if caps.supports_moe_cache_mib {
+            info!(
+                "MoE hot-expert GPU cache enabled: {} MiB (--moe-cache-mib)",
+                config.moe_cache_mib
+            );
+            cmd.arg("--moe-cache-mib")
+                .arg(config.moe_cache_mib.to_string());
+        } else {
+            warn!("--moe-cache-mib not supported by this llama-server binary");
         }
     }
 }
@@ -590,7 +705,6 @@ impl LlamaCppBackend {
         // Several flags changed across llama.cpp versions; probe --help once
         // per binary path (cached) to pick the right syntax and capabilities.
         let caps = probe_llama_server_caps(&server_bin).await;
-        let supports_load_mode = caps.supports_load_mode;
         let supports_spec_draft = caps.supports_spec_draft;
 
         // Quantized KV cache (--cache-type-k / --cache-type-v) cuts KV memory
@@ -626,31 +740,16 @@ impl LlamaCppBackend {
         // MTP/nextn: qwen3next/qwen35 GGUFs declare nextn_predict_layers
         // without writing the MTP tensors (llama.cpp #26916/#24737), and
         // builds that auto-load MTP reject them in check_tensor_dims.
-        // Athenas doesn't use MTP — disable it when the flag exists.
-        if caps.supports_no_mtp {
+        // Disable MTP by default unless the user explicitly selects `draft-mtp`.
+        let want_mtp = !self.embedding_mode
+            && !self.decision_mode
+            && config.spec_mode == athenas_core::SpeculativeMode::DraftMtp;
+        if caps.supports_no_mtp && !want_mtp {
             cmd.arg("--no-mtp");
         }
 
-        // mmap is the default in both flag eras — only pass a flag for
-        // non-default combinations.
-        if !config.use_mmap || config.use_mlock {
-            let mode = match (config.use_mmap, config.use_mlock) {
-                (true, true) => "mmap+mlock",
-                (false, true) => "mlock",
-                (false, false) => "none",
-                (true, false) => unreachable!(),
-            };
-            if supports_load_mode {
-                cmd.arg("--load-mode").arg(mode);
-            } else {
-                if !config.use_mmap {
-                    cmd.arg("--no-mmap");
-                }
-                if config.use_mlock {
-                    cmd.arg("--mlock");
-                }
-            }
-        }
+        // SSD/NVMe loading mode (--load-mode, --lazy-mode) & manual MoE offload.
+        add_storage_and_moe_args(&mut cmd, config, caps);
 
         // Multimodal projector (mmproj) for vision models
         let mmproj_path = config
@@ -716,8 +815,15 @@ impl LlamaCppBackend {
             }
         } else if !self.embedding_mode && !self.decision_mode && caps.supports_spec_type {
             if let Some(spec_arg) = config.spec_mode.as_llama_arg() {
-                info!("Model-free speculative decoding enabled: {}", spec_arg);
+                info!("Speculative decoding enabled: --spec-type {}", spec_arg);
                 cmd.arg("--spec-type").arg(spec_arg);
+                if config.spec_mode == athenas_core::SpeculativeMode::DraftMtp
+                    && supports_spec_draft
+                    && config.draft_max_tokens > 0
+                {
+                    cmd.arg("--spec-draft-n-max")
+                        .arg(config.draft_max_tokens.to_string());
+                }
             }
         }
 
@@ -2909,5 +3015,74 @@ mod tests {
         apply_reasoning_overrides(&mut body3, true, None);
         assert_eq!(body3["chat_template_kwargs"]["enable_thinking"], true);
         assert!(body3.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn storage_and_moe_args_emit_expected_flags_and_guard_incompatibilities() {
+        let full_caps = LlamaServerCaps::from_help_text(
+            "--load-mode - dio: --lazy-mode --cpu-moe --n-cpu-moe --moe-cache-mib --spec-type --spec-draft-n-max --no-mtp",
+        );
+        assert!(full_caps.supports_dio);
+        assert!(full_caps.supports_lazy_mode);
+        assert!(full_caps.supports_cpu_moe);
+        assert!(full_caps.supports_n_cpu_moe);
+        assert!(full_caps.supports_moe_cache_mib);
+
+        let args_of = |cfg: &ModelLoadConfig, caps: LlamaServerCaps| -> Vec<String> {
+            let mut cmd = tokio::process::Command::new("llama-server");
+            add_storage_and_moe_args(&mut cmd, cfg, caps);
+            cmd.as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().to_string())
+                .collect()
+        };
+
+        // Defaults emit zero extra flags (100% backwards-compatible)
+        assert!(args_of(&ModelLoadConfig::default(), full_caps).is_empty());
+
+        // NVMe mmap + lazy-mode on + manual MoE offload + hot-expert GPU cache
+        let cfg = ModelLoadConfig {
+            load_mode: athenas_core::LoadMode::Mmap,
+            lazy_mode: athenas_core::LazyMode::On,
+            moe_offload: athenas_core::MoeOffloadMode::FirstNLayers,
+            moe_cpu_layers: 20,
+            moe_cache_mib: 4096,
+            ..Default::default()
+        };
+        assert_eq!(
+            args_of(&cfg, full_caps),
+            vec![
+                "--load-mode",
+                "mmap",
+                "--lazy-mode",
+                "on",
+                "--n-cpu-moe",
+                "20",
+                "--moe-cache-mib",
+                "4096",
+            ]
+        );
+
+        // DirectIO + lazy-mode on must skip --lazy-mode on (requires mmap)
+        let dio_cfg = ModelLoadConfig {
+            load_mode: athenas_core::LoadMode::DirectIo,
+            lazy_mode: athenas_core::LazyMode::On,
+            moe_offload: athenas_core::MoeOffloadMode::AllCpu,
+            ..Default::default()
+        };
+        assert_eq!(
+            args_of(&dio_cfg, full_caps),
+            vec!["--load-mode", "dio", "--cpu-moe"]
+        );
+
+        // DirectIO falls back to mmap when binary lacks - dio:
+        let no_dio_caps = LlamaServerCaps {
+            supports_dio: false,
+            ..full_caps
+        };
+        assert_eq!(
+            args_of(&dio_cfg, no_dio_caps),
+            vec!["--load-mode", "mmap", "--cpu-moe"]
+        );
     }
 }

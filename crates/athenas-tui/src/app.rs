@@ -2715,6 +2715,39 @@ impl TuiApp {
                                     .set_status(format!("Speculative mode: {} — saved", next));
                             }
                         }
+                        ConfigField::LoadMode => {
+                            let next = self.server_panel_state.cycle_load_mode(forward);
+                            let config = self.sync_config_from_server_panel();
+                            if let Err(e) = self.save_config_async(config).await {
+                                self.server_panel_state
+                                    .set_error(format!("Failed to save config: {}", e));
+                            } else {
+                                self.server_panel_state
+                                    .set_status(format!("Model load mode: {} — saved", next));
+                            }
+                        }
+                        ConfigField::LazyMode => {
+                            let next = self.server_panel_state.cycle_lazy_mode(forward);
+                            let config = self.sync_config_from_server_panel();
+                            if let Err(e) = self.save_config_async(config).await {
+                                self.server_panel_state
+                                    .set_error(format!("Failed to save config: {}", e));
+                            } else {
+                                self.server_panel_state
+                                    .set_status(format!("NVMe lazy loading: {} — saved", next));
+                            }
+                        }
+                        ConfigField::MoeOffload => {
+                            let next = self.server_panel_state.cycle_moe_offload(forward);
+                            let config = self.sync_config_from_server_panel();
+                            if let Err(e) = self.save_config_async(config).await {
+                                self.server_panel_state
+                                    .set_error(format!("Failed to save config: {}", e));
+                            } else {
+                                self.server_panel_state
+                                    .set_status(format!("MoE offload: {} — saved", next));
+                            }
+                        }
                         f if f.is_toggle() => {
                             self.server_panel_state.toggle();
                             let config = self.sync_config_from_server_panel();

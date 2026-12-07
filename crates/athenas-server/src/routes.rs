@@ -338,6 +338,7 @@ pub fn create_router(
         .route("/v1/systemone", post(systemone))
         .route("/v1/tokenize", post(tokenize))
         .route("/v1/responses", post(responses))
+        .route("/v1/messages", post(anthropic_messages))
         .route("/v1/queue", get(queue_status))
         .route("/v1/models", get(list_models))
         .route("/v1/models/load", post(load_model_endpoint))
@@ -594,12 +595,20 @@ fn mask_api_key(api_key: &str) -> String {
     }
 }
 
-/// Extract the bearer token from the Authorization header.
+/// Extract the API key from `Authorization: Bearer <key>` or Anthropic's `x-api-key` header.
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     if let Some(auth) = headers.get("authorization") {
         if let Ok(auth_str) = auth.to_str() {
             if let Some(token) = auth_str.strip_prefix("Bearer ") {
                 return Some(token.to_string());
+            }
+        }
+    }
+    if let Some(api_key) = headers.get("x-api-key") {
+        if let Ok(key_str) = api_key.to_str() {
+            let trimmed = key_str.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
     }
@@ -3556,6 +3565,436 @@ async fn responses(
     }
 }
 
+#[tracing::instrument(skip_all, fields(endpoint = "/v1/messages"))]
+async fn anthropic_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::anthropic::AnthropicMessagesRequest>,
+) -> Response {
+    let model_opt = if req.model.is_empty() {
+        None
+    } else {
+        Some(req.model.as_str())
+    };
+    let effective_model_for_auth = resolve_effective_model_for_auth(&state, model_opt).await;
+    let auth_key_id: Option<String> =
+        match check_auth_full(&headers, &state, effective_model_for_auth.as_deref()).await {
+            AuthResult::NoAuthRequired => None,
+            AuthResult::Allowed { key_id, .. } => Some(key_id),
+            AuthResult::Unauthorized => {
+                return crate::anthropic::anthropic_error(
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    "Invalid or missing API key",
+                );
+            }
+            AuthResult::RateLimited => {
+                return crate::anthropic::anthropic_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    "Rate limit exceeded for this API key",
+                );
+            }
+            AuthResult::QuotaExceeded => {
+                return crate::anthropic::anthropic_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    "Daily token quota exceeded",
+                );
+            }
+            AuthResult::Forbidden => {
+                return crate::anthropic::anthropic_error(
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    "This API key is not allowed to use the requested model",
+                );
+            }
+        };
+
+    let (_permit, queue_pos) = match acquire_with_tracking(&state).await {
+        Some((permit, pos)) => (permit, pos),
+        None => {
+            return crate::anthropic::anthropic_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "Server is currently overloaded",
+            );
+        }
+    };
+
+    let mut chat_req = crate::anthropic::anthropic_to_chat_request(&req);
+    let model_id = chat_req.model.clone();
+
+    let (backend, resolved_model_id): (Arc<dyn Backend>, String) = {
+        let mgr = state.model_manager.lock().await;
+        let mut backend: Option<Arc<dyn Backend>> = None;
+        let mut resolved = String::new();
+
+        if let Some(b) = mgr.get(Some(model_id.as_str())) {
+            backend = Some(b);
+            resolved = loaded_model_id_for_request(&mgr, &model_id);
+        }
+        if backend.is_none() {
+            if let Some(b) = mgr.get(None) {
+                resolved = loaded_model_id_for_request(&mgr, &model_id);
+                backend = Some(b);
+            }
+        }
+
+        match backend {
+            Some(b) => (b, resolved),
+            None => {
+                return crate::anthropic::anthropic_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found_error",
+                    &format!("No model loaded for model '{}'", model_id),
+                );
+            }
+        }
+    };
+
+    let backend = maybe_recover_backend(&state, &resolved_model_id, backend).await;
+    {
+        let profile = {
+            let mgr = state.model_manager.lock().await;
+            mgr.get_profile(&resolved_model_id)
+        };
+        let eff = profile.resolve(&state.inference_defaults);
+        apply_model_profile_to_chat_request(&mut chat_req, &eff);
+    }
+
+    let public_model = public_model_name(
+        &model_id,
+        &resolved_model_id,
+        backend.model_info().map(|i| i.name.clone()),
+    );
+    let msg_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
+
+    if chat_req.stream {
+        let (tx, rx) = tokio::sync::mpsc::channel::<StreamChunk>(100);
+        let model_name = public_model.clone();
+        let metrics = state.metrics.clone();
+        let api_key_mgr_clone = state.api_key_manager.clone();
+        let auth_key_id_clone = auth_key_id.clone();
+
+        tokio::spawn(async move {
+            let tx_err = tx.clone();
+            if let Err(e) = backend.chat_stream(chat_req, tx).await {
+                tracing::error!("Anthropic stream error: {}", e);
+                let _ = tx_err
+                    .send(StreamChunk {
+                        done: true,
+                        error: Some(e.to_string()),
+                        ..Default::default()
+                    })
+                    .await;
+            }
+        });
+
+        let stream = async_stream::stream! {
+            let _permit = _permit;
+            let mut rx = rx;
+
+            let msg_start = serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": msg_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model_name,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": { "input_tokens": 0, "output_tokens": 0 }
+                }
+            });
+            yield Ok::<Event, std::convert::Infallible>(
+                Event::default().event("message_start").data(msg_start.to_string())
+            );
+
+            // Track currently open content block: 0=none, 1=thinking, 2=text, 3=tool_use
+            let mut active_kind: u8 = 0;
+            let mut block_index: usize = 0;
+            let mut has_open_block = false;
+            let mut saw_tool_calls = false;
+            let mut active_tool_idx: Option<u64> = None;
+
+            while let Some(chunk) = rx.recv().await {
+                if let Some(ref err_msg) = chunk.error {
+                    let err_json = serde_json::json!({
+                        "type": "error",
+                        "error": {
+                            "type": "api_error",
+                            "message": err_msg,
+                        }
+                    });
+                    yield Ok::<Event, std::convert::Infallible>(
+                        Event::default().event("error").data(err_json.to_string())
+                    );
+                    break;
+                }
+
+                if chunk.done {
+                    if has_open_block {
+                        let stop = serde_json::json!({
+                            "type": "content_block_stop",
+                            "index": block_index,
+                        });
+                        yield Ok::<Event, std::convert::Infallible>(
+                            Event::default().event("content_block_stop").data(stop.to_string())
+                        );
+                    }
+
+                    let output_tokens = chunk.stats.as_ref().map(|s| s.tokens_generated).unwrap_or(0);
+                    if let Some(stats) = &chunk.stats {
+                        metrics.record_tokens(&model_name, stats.tokens_prompt, stats.tokens_generated);
+                        if let Some(ref key_id) = auth_key_id_clone {
+                            if let Some(ref mgr_arc) = api_key_mgr_clone {
+                                let mut mgr = mgr_arc.lock().await;
+                                if let Some(key) = mgr.get_key(key_id).cloned() {
+                                    mgr.record_usage(
+                                        &key,
+                                        stats.tokens_prompt as u64,
+                                        stats.tokens_generated as u64,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    let stop_reason = crate::anthropic::map_stop_reason(
+                        chunk.finish_reason.as_deref(),
+                        saw_tool_calls,
+                    );
+                    let delta = serde_json::json!({
+                        "type": "message_delta",
+                        "delta": {
+                            "stop_reason": stop_reason,
+                            "stop_sequence": null,
+                        },
+                        "usage": {
+                            "output_tokens": output_tokens,
+                        }
+                    });
+                    yield Ok::<Event, std::convert::Infallible>(
+                        Event::default().event("message_delta").data(delta.to_string())
+                    );
+                    let stop_msg = serde_json::json!({ "type": "message_stop" });
+                    yield Ok::<Event, std::convert::Infallible>(
+                        Event::default().event("message_stop").data(stop_msg.to_string())
+                    );
+                    break;
+                }
+
+                if let Some(ref tc_val) = chunk.tool_calls_delta {
+                    if let Some(arr) = tc_val.as_array() {
+                        for item in arr {
+                            saw_tool_calls = true;
+                            let idx = item.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if active_kind != 3 || active_tool_idx != Some(idx) {
+                                if has_open_block {
+                                    let stop = serde_json::json!({
+                                        "type": "content_block_stop",
+                                        "index": block_index,
+                                    });
+                                    yield Ok::<Event, std::convert::Infallible>(
+                                        Event::default()
+                                            .event("content_block_stop")
+                                            .data(stop.to_string())
+                                    );
+                                    block_index += 1;
+                                }
+                                let tool_id = item
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from)
+                                    .unwrap_or_else(|| format!("toolu_{}", idx));
+                                let tool_name = item
+                                    .get("function")
+                                    .and_then(|f| f.get("name"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let start = serde_json::json!({
+                                    "type": "content_block_start",
+                                    "index": block_index,
+                                    "content_block": {
+                                        "type": "tool_use",
+                                        "id": tool_id,
+                                        "name": tool_name,
+                                        "input": {}
+                                    }
+                                });
+                                yield Ok::<Event, std::convert::Infallible>(
+                                    Event::default()
+                                        .event("content_block_start")
+                                        .data(start.to_string())
+                                );
+                                active_kind = 3;
+                                active_tool_idx = Some(idx);
+                                has_open_block = true;
+                            }
+                            if let Some(args) = item
+                                .get("function")
+                                .and_then(|f| f.get("arguments"))
+                                .and_then(|v| v.as_str())
+                            {
+                                if !args.is_empty() {
+                                    let delta = serde_json::json!({
+                                        "type": "content_block_delta",
+                                        "index": block_index,
+                                        "delta": {
+                                            "type": "input_json_delta",
+                                            "partial_json": args,
+                                        }
+                                    });
+                                    yield Ok::<Event, std::convert::Infallible>(
+                                        Event::default()
+                                            .event("content_block_delta")
+                                            .data(delta.to_string())
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if chunk.text.is_empty() {
+                    continue;
+                }
+
+                if chunk.is_reasoning {
+                    if active_kind != 1 {
+                        if has_open_block {
+                            let stop = serde_json::json!({
+                                "type": "content_block_stop",
+                                "index": block_index,
+                            });
+                            yield Ok::<Event, std::convert::Infallible>(
+                                Event::default()
+                                    .event("content_block_stop")
+                                    .data(stop.to_string())
+                            );
+                            block_index += 1;
+                        }
+                        let start = serde_json::json!({
+                            "type": "content_block_start",
+                            "index": block_index,
+                            "content_block": { "type": "thinking", "thinking": "" }
+                        });
+                        yield Ok::<Event, std::convert::Infallible>(
+                            Event::default()
+                                .event("content_block_start")
+                                .data(start.to_string())
+                        );
+                        active_kind = 1;
+                        has_open_block = true;
+                    }
+                    let delta = serde_json::json!({
+                        "type": "content_block_delta",
+                        "index": block_index,
+                        "delta": {
+                            "type": "thinking_delta",
+                            "thinking": chunk.text,
+                        }
+                    });
+                    yield Ok::<Event, std::convert::Infallible>(
+                        Event::default()
+                            .event("content_block_delta")
+                            .data(delta.to_string())
+                    );
+                } else {
+                    if active_kind != 2 {
+                        if has_open_block {
+                            let stop = serde_json::json!({
+                                "type": "content_block_stop",
+                                "index": block_index,
+                            });
+                            yield Ok::<Event, std::convert::Infallible>(
+                                Event::default()
+                                    .event("content_block_stop")
+                                    .data(stop.to_string())
+                            );
+                            block_index += 1;
+                        }
+                        let start = serde_json::json!({
+                            "type": "content_block_start",
+                            "index": block_index,
+                            "content_block": { "type": "text", "text": "" }
+                        });
+                        yield Ok::<Event, std::convert::Infallible>(
+                            Event::default()
+                                .event("content_block_start")
+                                .data(start.to_string())
+                        );
+                        active_kind = 2;
+                        has_open_block = true;
+                    }
+                    let delta = serde_json::json!({
+                        "type": "content_block_delta",
+                        "index": block_index,
+                        "delta": {
+                            "type": "text_delta",
+                            "text": chunk.text,
+                        }
+                    });
+                    yield Ok::<Event, std::convert::Infallible>(
+                        Event::default()
+                            .event("content_block_delta")
+                            .data(delta.to_string())
+                    );
+                }
+            }
+        };
+
+        Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response()
+    } else {
+        match backend.chat(chat_req).await {
+            Ok(resp) => {
+                state.metrics.record_tokens(
+                    &public_model,
+                    resp.stats.tokens_prompt,
+                    resp.stats.tokens_generated,
+                );
+                if let Some(ref key_id) = auth_key_id {
+                    if let Some(ref mgr_arc) = state.api_key_manager {
+                        let mut mgr = mgr_arc.lock().await;
+                        if let Some(key) = mgr.get_key(key_id).cloned() {
+                            mgr.record_usage(
+                                &key,
+                                resp.stats.tokens_prompt as u64,
+                                resp.stats.tokens_generated as u64,
+                            );
+                        }
+                    }
+                }
+                let json =
+                    crate::anthropic::build_anthropic_response(&msg_id, &public_model, &resp);
+                with_queue_headers(&state, queue_pos, Json(json).into_response())
+            }
+            Err(e) => {
+                tracing::error!(
+                    "Anthropic Messages API error with model '{}': {}",
+                    resolved_model_id,
+                    e
+                );
+                state
+                    .metrics
+                    .errors_total
+                    .with_label_values(&["/v1/messages", "inference"])
+                    .inc();
+                crate::anthropic::anthropic_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "api_error",
+                    &e.to_string(),
+                )
+            }
+        }
+    }
+}
+
 #[tracing::instrument(skip_all, fields(endpoint = "/v1/systemone"))]
 async fn systemone(
     State(state): State<AppState>,
@@ -4915,7 +5354,12 @@ async fn update_model_profile_endpoint(
         || patch.draft_model.is_some()
         || patch.draft_max_tokens.is_some()
         || patch.spec_mode.is_some()
-        || patch.prompt_cache_enabled.is_some();
+        || patch.prompt_cache_enabled.is_some()
+        || patch.load_mode.is_some()
+        || patch.lazy_mode.is_some()
+        || patch.moe_offload.is_some()
+        || patch.moe_cpu_layers.is_some()
+        || patch.moe_cache_mib.is_some();
 
     let resolved_id = {
         let mgr = state.model_manager.lock().await;

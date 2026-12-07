@@ -1,3 +1,4 @@
+pub mod anthropic;
 pub mod api_keys;
 pub mod audit_log;
 pub mod metrics;
