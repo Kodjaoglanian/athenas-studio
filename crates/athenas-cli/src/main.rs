@@ -140,6 +140,16 @@ enum Commands {
     /// Update athenas to the latest release
     Update,
 
+    /// Run as an MCP (Model Context Protocol) server over stdio
+    Mcp {
+        /// Athenas API server URL (defaults to host:port from ~/.athenas/config.toml)
+        #[arg(long)]
+        url: Option<String>,
+        /// Optional API key for the Athenas API server (or set ATHENAS_API_KEY)
+        #[arg(long)]
+        api_key: Option<String>,
+    },
+
     /// Transcribe audio using Whisper
     Transcribe {
         /// Audio file path (wav, mp3, flac, ogg, etc.)
@@ -232,6 +242,7 @@ async fn main() -> anyhow::Result<()> {
     let command = cli.command.unwrap_or(Commands::Tui);
 
     let is_tui = matches!(command, Commands::Tui);
+    let is_mcp = matches!(command, Commands::Mcp { .. });
 
     let filter = if cli.debug {
         EnvFilter::new("debug")
@@ -259,7 +270,15 @@ async fn main() -> anyhow::Result<()> {
 
         commands::tui::run_with_log_buffer(log_buffer).await?;
     } else if !skip_tracing_init {
-        tracing_subscriber::fmt().with_env_filter(filter).init();
+        if is_mcp {
+            // MCP uses stdout exclusively for JSON-RPC 2.0; logs must go to stderr.
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .init();
+        } else {
+            tracing_subscriber::fmt().with_env_filter(filter).init();
+        }
     }
 
     if !is_tui {
@@ -358,6 +377,7 @@ async fn main() -> anyhow::Result<()> {
             },
             Commands::Login { token } => commands::config::login(token).await?,
             Commands::Update => commands::update::run().await?,
+            Commands::Mcp { url, api_key } => commands::mcp::run(url, api_key).await?,
             Commands::Transcribe {
                 audio,
                 model,

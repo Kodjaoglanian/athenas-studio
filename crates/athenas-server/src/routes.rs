@@ -339,6 +339,8 @@ pub fn create_router(
         .route("/v1/tokenize", post(tokenize))
         .route("/v1/responses", post(responses))
         .route("/v1/messages", post(anthropic_messages))
+        .route("/mcp", post(mcp_endpoint))
+        .route("/v1/mcp", post(mcp_endpoint))
         .route("/v1/queue", get(queue_status))
         .route("/v1/models", get(list_models))
         .route("/v1/models/load", post(load_model_endpoint))
@@ -3992,6 +3994,45 @@ async fn anthropic_messages(
                 )
             }
         }
+    }
+}
+
+#[tracing::instrument(skip_all, fields(endpoint = "/mcp"))]
+async fn mcp_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::mcp::JsonRpcRequest>,
+) -> Response {
+    match check_auth_full(&headers, &state, None).await {
+        AuthResult::NoAuthRequired | AuthResult::Allowed { .. } => {}
+        AuthResult::Unauthorized => {
+            return api_error(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "Invalid or missing API key",
+            );
+        }
+        AuthResult::RateLimited | AuthResult::QuotaExceeded => {
+            return api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "Rate limit exceeded for this API key",
+            );
+        }
+        AuthResult::Forbidden => {
+            return api_error(StatusCode::FORBIDDEN, "permission_error", "Forbidden");
+        }
+    }
+
+    let ctx = crate::mcp::McpContext::InProcess {
+        model_manager: state.model_manager.clone(),
+        inference_defaults: state.inference_defaults.clone(),
+        auto_install_deps: state.auto_install_deps,
+    };
+
+    match crate::mcp::handle_mcp_request(req, &ctx).await {
+        Some(resp) => Json(resp).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
     }
 }
 

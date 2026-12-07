@@ -1,6 +1,7 @@
 pub mod anthropic;
 pub mod api_keys;
 pub mod audit_log;
+pub mod mcp;
 pub mod metrics;
 pub mod middleware;
 pub mod model_manager;
