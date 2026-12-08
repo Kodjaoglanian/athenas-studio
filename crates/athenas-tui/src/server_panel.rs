@@ -171,6 +171,7 @@ pub enum ConfigField {
     MoeOffload,
     MoeCpuLayers,
     MoeCacheMib,
+    MoeCacheCpuShare,
     // Vector store
     VectorStoreEnabled,
     VectorStoreMaxDocs,
@@ -242,6 +243,7 @@ impl ConfigField {
             ConfigField::MoeOffload,
             ConfigField::MoeCpuLayers,
             ConfigField::MoeCacheMib,
+            ConfigField::MoeCacheCpuShare,
             ConfigField::VectorStoreEnabled,
             ConfigField::VectorStoreMaxDocs,
             ConfigField::VectorStoreTopK,
@@ -308,6 +310,7 @@ impl ConfigField {
             ConfigField::MoeOffload => "MoE Offload",
             ConfigField::MoeCpuLayers => "MoE CPU Layers",
             ConfigField::MoeCacheMib => "MoE GPU Cache (MiB)",
+            ConfigField::MoeCacheCpuShare => "MoE Cache CPU Share",
             ConfigField::VectorStoreEnabled => "Vector Store",
             ConfigField::VectorStoreMaxDocs => "VS Max Documents",
             ConfigField::VectorStoreTopK => "VS Default Top-K",
@@ -373,7 +376,8 @@ impl ConfigField {
             | ConfigField::LazyMode
             | ConfigField::MoeOffload
             | ConfigField::MoeCpuLayers
-            | ConfigField::MoeCacheMib => "ADVANCED",
+            | ConfigField::MoeCacheMib
+            | ConfigField::MoeCacheCpuShare => "ADVANCED",
             ConfigField::VectorStoreEnabled
             | ConfigField::VectorStoreMaxDocs
             | ConfigField::VectorStoreTopK => "VECTOR STORE",
@@ -487,7 +491,8 @@ impl ConfigField {
             | ConfigField::LazyMode
             | ConfigField::MoeOffload
             | ConfigField::MoeCpuLayers
-            | ConfigField::MoeCacheMib => ServerSubTab::Advanced,
+            | ConfigField::MoeCacheMib
+            | ConfigField::MoeCacheCpuShare => ServerSubTab::Advanced,
             ConfigField::VectorStoreEnabled
             | ConfigField::VectorStoreMaxDocs
             | ConfigField::VectorStoreTopK => ServerSubTab::RagCache,
@@ -630,6 +635,7 @@ pub struct ServerPanelState {
     pub moe_offload: athenas_core::MoeOffloadMode,
     pub moe_cpu_layers: u32,
     pub moe_cache_mib: u32,
+    pub moe_cache_cpu_share: f32,
     /// Pass-through from config — allows auto-installing system deps
     /// (libgomp, Vulkan loader) via the OS package manager.
     pub auto_install_deps: bool,
@@ -744,6 +750,7 @@ impl ServerPanelState {
             moe_offload: config.inference.moe_offload,
             moe_cpu_layers: config.inference.moe_cpu_layers,
             moe_cache_mib: config.inference.moe_cache_mib,
+            moe_cache_cpu_share: config.inference.moe_cache_cpu_share,
             auto_install_deps: config.inference.auto_install_deps,
             vs_enabled: config.server.vector_store.enabled,
             vs_max_documents: config.server.vector_store.max_documents,
@@ -869,6 +876,7 @@ impl ServerPanelState {
         self.moe_offload = config.inference.moe_offload;
         self.moe_cpu_layers = config.inference.moe_cpu_layers;
         self.moe_cache_mib = config.inference.moe_cache_mib;
+        self.moe_cache_cpu_share = config.inference.moe_cache_cpu_share;
         self.vs_enabled = config.server.vector_store.enabled;
         self.vs_max_documents = config.server.vector_store.max_documents;
         self.vs_top_k = config.server.vector_store.default_top_k;
@@ -1080,6 +1088,13 @@ impl ServerPanelState {
                     format!("{} MiB", self.moe_cache_mib)
                 }
             }
+            ConfigField::MoeCacheCpuShare => {
+                if self.moe_cache_cpu_share <= 0.0 {
+                    "0.00 (GPU upload)".to_string()
+                } else {
+                    format!("{:.2}", self.moe_cache_cpu_share)
+                }
+            }
             ConfigField::VectorStoreEnabled => on_off(self.vs_enabled),
             ConfigField::VectorStoreMaxDocs => {
                 if self.vs_max_documents == 0 {
@@ -1239,6 +1254,9 @@ impl ServerPanelState {
             ConfigField::MoeCacheMib => {
                 "GPU cache (MiB) for hot MoE experts kept on CPU (0 = off, --moe-cache-mib)"
             }
+            ConfigField::MoeCacheCpuShare => {
+                "Fraction 0.0-1.0 of MoE cache misses run on CPU (--moe-cache-cpu-share)"
+            }
             ConfigField::VectorStoreEnabled => "Enable integrated vector store for RAG",
             ConfigField::VectorStoreMaxDocs => "Max documents (0 = unlimited)",
             ConfigField::VectorStoreTopK => "Default search results count",
@@ -1283,6 +1301,7 @@ impl ServerPanelState {
             ConfigField::MoeOffload => self.moe_offload.to_string(),
             ConfigField::MoeCpuLayers => self.moe_cpu_layers.to_string(),
             ConfigField::MoeCacheMib => self.moe_cache_mib.to_string(),
+            ConfigField::MoeCacheCpuShare => format!("{:.2}", self.moe_cache_cpu_share),
             ConfigField::MinP => self.min_p.map(|v| v.to_string()).unwrap_or_default(),
             ConfigField::RepeatPenalty => self
                 .repeat_penalty
@@ -1580,6 +1599,13 @@ impl ServerPanelState {
                 }
                 self.moe_cache_mib = n;
             }
+            ConfigField::MoeCacheCpuShare => {
+                let v = value.parse::<f32>().map_err(|_| "Must be 0.0-1.0")?;
+                if !(0.0..=1.0).contains(&v) {
+                    return Err("Must be between 0.0 and 1.0".to_string());
+                }
+                self.moe_cache_cpu_share = v;
+            }
             ConfigField::VectorStoreMaxDocs => {
                 self.vs_max_documents = value
                     .parse::<usize>()
@@ -1724,6 +1750,7 @@ impl ServerPanelState {
             moe_offload: Some(self.moe_offload),
             moe_cpu_layers: Some(self.moe_cpu_layers),
             moe_cache_mib: Some(self.moe_cache_mib),
+            moe_cache_cpu_share: Some(self.moe_cache_cpu_share),
             temperature: Some(self.temperature),
             top_p: Some(self.top_p),
             min_p: self.min_p,
@@ -1768,6 +1795,7 @@ impl ServerPanelState {
         self.moe_offload = eff.moe_offload;
         self.moe_cpu_layers = eff.moe_cpu_layers;
         self.moe_cache_mib = eff.moe_cache_mib;
+        self.moe_cache_cpu_share = eff.moe_cache_cpu_share;
         self.temperature = eff.temperature;
         self.top_p = eff.top_p;
         self.min_p = eff.min_p;
@@ -2017,6 +2045,7 @@ impl ServerPanelState {
             moe_offload: self.moe_offload,
             moe_cpu_layers: self.moe_cpu_layers,
             moe_cache_mib: self.moe_cache_mib,
+            moe_cache_cpu_share: self.moe_cache_cpu_share,
             default_temperature: self.temperature,
             default_top_p: self.top_p,
             default_min_p: self.min_p,
@@ -2089,6 +2118,7 @@ impl ServerPanelState {
         config.inference.moe_offload = self.moe_offload;
         config.inference.moe_cpu_layers = self.moe_cpu_layers;
         config.inference.moe_cache_mib = self.moe_cache_mib;
+        config.inference.moe_cache_cpu_share = self.moe_cache_cpu_share;
         config.server.vector_store.enabled = self.vs_enabled;
         config.server.vector_store.max_documents = self.vs_max_documents;
         config.server.vector_store.default_top_k = self.vs_top_k;

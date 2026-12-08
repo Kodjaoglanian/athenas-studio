@@ -116,6 +116,9 @@ pub struct InferenceConfig {
     /// GPU cache size (MiB) for hot MoE experts offloaded to CPU (`--moe-cache-mib`, 0 = disabled).
     #[serde(default)]
     pub moe_cache_mib: u32,
+    /// Fraction (0.0–1.0) of MoE cache misses computed on CPU instead of uploading to GPU (`--moe-cache-cpu-share`).
+    #[serde(default)]
+    pub moe_cache_cpu_share: f32,
 }
 
 fn default_ubatch_size_cfg() -> u32 {
@@ -453,6 +456,7 @@ impl Default for AppConfig {
                 moe_offload: MoeOffloadMode::Off,
                 moe_cpu_layers: 0,
                 moe_cache_mib: 0,
+                moe_cache_cpu_share: 0.0,
             },
             server: ServerConfig {
                 default_host: "127.0.0.1".to_string(),

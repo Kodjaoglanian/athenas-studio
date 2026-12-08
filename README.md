@@ -695,6 +695,7 @@ lazy_mode = "auto"              # auto, on, off (stream large tensors on demand 
 moe_offload = "off"             # off, all-cpu (--cpu-moe), first-n-layers (--n-cpu-moe)
 moe_cpu_layers = 0              # first N MoE layers kept in CPU RAM when moe_offload = "first-n-layers"
 moe_cache_mib = 0               # GPU cache (MiB) for hot MoE experts kept on CPU (0 = disabled)
+moe_cache_cpu_share = 0.0       # fraction (0.0-1.0) of MoE cache misses computed on CPU (--moe-cache-cpu-share)
 auto_install_deps = false       # allow apt/dnf/pacman to install missing libs (libgomp, Vulkan)
 
 [server]

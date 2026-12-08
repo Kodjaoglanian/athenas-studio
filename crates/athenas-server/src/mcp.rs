@@ -346,7 +346,7 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "update_model_profile",
-            "description": "Update per-model settings (sampling params hot-apply immediately; load/allocation params such as context_size, kv_cache_type, load_mode, lazy_mode, spec_mode, moe_offload, moe_cpu_layers, moe_cache_mib apply on next reload).",
+            "description": "Update per-model settings (sampling & reasoning_enabled hot-apply immediately; load/allocation params such as context_size, kv_cache_type, load_mode, lazy_mode, spec_mode, moe_offload, moe_cpu_layers, moe_cache_mib, moe_cache_cpu_share apply on next reload).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -892,7 +892,8 @@ async fn execute_tool(name: &str, args: &Value, ctx: &McpContext) -> Result<Valu
                 || patch.lazy_mode.is_some()
                 || patch.moe_offload.is_some()
                 || patch.moe_cpu_layers.is_some()
-                || patch.moe_cache_mib.is_some();
+                || patch.moe_cache_mib.is_some()
+                || patch.moe_cache_cpu_share.is_some();
 
             let id_for_io = model_id.clone();
             let merged = tokio::task::spawn_blocking(move || -> Result<ModelProfile, String> {

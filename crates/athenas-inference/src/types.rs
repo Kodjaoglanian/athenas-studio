@@ -314,6 +314,9 @@ pub struct ModelLoadConfig {
     /// GPU cache size (MiB) for hot MoE experts kept in CPU RAM (`--moe-cache-mib`, 0 = disabled).
     #[serde(default)]
     pub moe_cache_mib: u32,
+    /// Fraction (0.0–1.0) of MoE cache misses computed on CPU instead of GPU upload (`--moe-cache-cpu-share`).
+    #[serde(default)]
+    pub moe_cache_cpu_share: f32,
     /// Model-level generation defaults (used when a request omits them).
     #[serde(default = "default_temperature")]
     pub default_temperature: f32,
@@ -421,6 +424,7 @@ impl ModelLoadConfig {
             moe_offload: eff.moe_offload,
             moe_cpu_layers: eff.moe_cpu_layers,
             moe_cache_mib: eff.moe_cache_mib,
+            moe_cache_cpu_share: eff.moe_cache_cpu_share,
             default_temperature: eff.temperature,
             default_top_p: eff.top_p,
             default_min_p: eff.min_p,
@@ -467,6 +471,7 @@ impl Default for ModelLoadConfig {
             moe_offload: athenas_core::MoeOffloadMode::Off,
             moe_cpu_layers: 0,
             moe_cache_mib: 0,
+            moe_cache_cpu_share: 0.0,
             default_temperature: 0.7,
             default_top_p: 0.9,
             default_min_p: None,

@@ -136,6 +136,7 @@ struct LlamaServerCaps {
     supports_cpu_moe: bool,
     supports_n_cpu_moe: bool,
     supports_moe_cache_mib: bool,
+    supports_moe_cache_cpu_share: bool,
     supports_spec_draft: bool,
     supports_spec_type: bool,
     supports_no_mtp: bool,
@@ -153,6 +154,7 @@ impl LlamaServerCaps {
             supports_cpu_moe: help_text.contains("--cpu-moe"),
             supports_n_cpu_moe: help_text.contains("--n-cpu-moe"),
             supports_moe_cache_mib: help_text.contains("--moe-cache-mib"),
+            supports_moe_cache_cpu_share: help_text.contains("--moe-cache-cpu-share"),
             supports_spec_draft: help_text.contains("--spec-draft-n-max"),
             supports_spec_type: help_text.contains("--spec-type"),
             supports_no_mtp: help_text.contains("--no-mtp"),
@@ -265,6 +267,20 @@ fn add_storage_and_moe_args(
                 .arg(config.moe_cache_mib.to_string());
         } else {
             warn!("--moe-cache-mib not supported by this llama-server binary");
+        }
+
+        let share = config.moe_cache_cpu_share.clamp(0.0, 1.0);
+        if share > 0.0 {
+            if caps.supports_moe_cache_cpu_share {
+                info!(
+                    "MoE cache CPU miss share enabled: {:.2} (--moe-cache-cpu-share)",
+                    share
+                );
+                cmd.arg("--moe-cache-cpu-share")
+                    .arg(format!("{:.2}", share));
+            } else {
+                warn!("--moe-cache-cpu-share not supported by this llama-server binary");
+            }
         }
     }
 }
@@ -3029,13 +3045,14 @@ mod tests {
     #[test]
     fn storage_and_moe_args_emit_expected_flags_and_guard_incompatibilities() {
         let full_caps = LlamaServerCaps::from_help_text(
-            "--load-mode - dio: --lazy-mode --cpu-moe --n-cpu-moe --moe-cache-mib --spec-type --spec-draft-n-max --no-mtp",
+            "--load-mode - dio: --lazy-mode --cpu-moe --n-cpu-moe --moe-cache-mib --moe-cache-cpu-share --spec-type --spec-draft-n-max --no-mtp",
         );
         assert!(full_caps.supports_dio);
         assert!(full_caps.supports_lazy_mode);
         assert!(full_caps.supports_cpu_moe);
         assert!(full_caps.supports_n_cpu_moe);
         assert!(full_caps.supports_moe_cache_mib);
+        assert!(full_caps.supports_moe_cache_cpu_share);
 
         let args_of = |cfg: &ModelLoadConfig, caps: LlamaServerCaps| -> Vec<String> {
             let mut cmd = tokio::process::Command::new("llama-server");
@@ -3056,6 +3073,7 @@ mod tests {
             moe_offload: athenas_core::MoeOffloadMode::FirstNLayers,
             moe_cpu_layers: 20,
             moe_cache_mib: 4096,
+            moe_cache_cpu_share: 0.75,
             ..Default::default()
         };
         assert_eq!(
@@ -3069,6 +3087,8 @@ mod tests {
                 "20",
                 "--moe-cache-mib",
                 "4096",
+                "--moe-cache-cpu-share",
+                "0.75",
             ]
         );
 

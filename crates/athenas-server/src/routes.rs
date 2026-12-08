@@ -5406,7 +5406,8 @@ async fn update_model_profile_endpoint(
         || patch.lazy_mode.is_some()
         || patch.moe_offload.is_some()
         || patch.moe_cpu_layers.is_some()
-        || patch.moe_cache_mib.is_some();
+        || patch.moe_cache_mib.is_some()
+        || patch.moe_cache_cpu_share.is_some();
 
     let resolved_id = {
         let mgr = state.model_manager.lock().await;

@@ -354,6 +354,8 @@ pub struct ModelProfile {
     pub moe_cpu_layers: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moe_cache_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe_cache_cpu_share: Option<f32>,
 
     // ── Generation / sampler defaults (hot-updatable without reloading) ──
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -398,6 +400,7 @@ pub struct EffectiveModelProfile {
     pub moe_offload: MoeOffloadMode,
     pub moe_cpu_layers: u32,
     pub moe_cache_mib: u32,
+    pub moe_cache_cpu_share: f32,
     pub temperature: f32,
     pub top_p: f32,
     pub min_p: Option<f32>,
@@ -441,6 +444,10 @@ impl ModelProfile {
             moe_offload: self.moe_offload.unwrap_or(global.moe_offload),
             moe_cpu_layers: self.moe_cpu_layers.unwrap_or(global.moe_cpu_layers),
             moe_cache_mib: self.moe_cache_mib.unwrap_or(global.moe_cache_mib),
+            moe_cache_cpu_share: self
+                .moe_cache_cpu_share
+                .unwrap_or(global.moe_cache_cpu_share)
+                .clamp(0.0, 1.0),
             temperature: self.temperature.unwrap_or(global.default_temperature),
             top_p: self.top_p.unwrap_or(global.default_top_p),
             min_p: self.min_p.or(global.default_min_p),
@@ -508,6 +515,9 @@ impl ModelProfile {
         }
         if patch.moe_cache_mib.is_some() {
             self.moe_cache_mib = patch.moe_cache_mib;
+        }
+        if patch.moe_cache_cpu_share.is_some() {
+            self.moe_cache_cpu_share = patch.moe_cache_cpu_share;
         }
         if patch.temperature.is_some() {
             self.temperature = patch.temperature;
@@ -754,6 +764,7 @@ mod tests {
             moe_offload: Some(MoeOffloadMode::FirstNLayers),
             moe_cpu_layers: Some(16),
             moe_cache_mib: Some(4096),
+            moe_cache_cpu_share: Some(0.5),
             spec_mode: Some(SpeculativeMode::DraftMtp),
             ..Default::default()
         };
@@ -763,6 +774,7 @@ mod tests {
         assert_eq!(eff.moe_offload, MoeOffloadMode::FirstNLayers);
         assert_eq!(eff.moe_cpu_layers, 16);
         assert_eq!(eff.moe_cache_mib, 4096);
+        assert!((eff.moe_cache_cpu_share - 0.5).abs() < 1e-6);
         assert_eq!(eff.spec_mode, SpeculativeMode::DraftMtp);
 
         p.merge_patch(ModelProfile {
