@@ -56,7 +56,11 @@ pub async fn list() -> Result<()> {
     };
     table.add_row(vec![
         "Magnitude",
-        if magnitude_bin.is_some() { "✓" } else { "✗" },
+        if magnitude_bin.is_some() {
+            "✓"
+        } else {
+            "✗"
+        },
         &magnitude_details,
     ]);
 
