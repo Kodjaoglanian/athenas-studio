@@ -2361,6 +2361,7 @@ async fn load_model_endpoint(
         Some("llama.cpp") | Some("llamacpp") | Some("llama") => athenas_core::BackendType::LlamaCpp,
         Some("vllm") => athenas_core::BackendType::Vllm,
         Some("onnx") => athenas_core::BackendType::Onnx,
+        Some("magnitude") => athenas_core::BackendType::Magnitude,
         _ => athenas_core::BackendType::Auto,
     };
 

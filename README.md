@@ -32,7 +32,7 @@
 - **Multi-Model Management** — Load, unload, and switch between multiple models simultaneously in the TUI server panel
 - **Multimodal Model Support** — Automatic mmproj (multimodal projector) detection and download for vision models (llama.cpp)
 - **CLI Commands** — Full command-line interface for scripting and automation
-- **Multiple Backends** — llama.cpp (CUDA/ROCm/Vulkan/CPU) and vLLM (CUDA/ROCm)
+- **Multiple Backends** — llama.cpp (CUDA/ROCm/Vulkan/Metal/CPU), vLLM (CUDA/ROCm), ONNX Runtime, and [Magnitude](https://github.com/magnitudedev/magnitude) (`--backend magnitude`)
 - **GPU Auto-Download** — Automatically downloads the correct GPU-accelerated llama-server binary (Vulkan for Linux, CUDA for Windows, Metal for macOS) based on detected hardware
 - **HuggingFace Integration** — Search, download, and manage models from HuggingFace Hub with automatic mmproj download
 - **Native MCP Server (stdio & HTTP)** — Full Model Context Protocol (JSON-RPC 2.0) server via `athenas mcp` (stdio) and `POST /mcp` / `POST /v1/mcp` (HTTP), exposing 10 tools, 4 resources, and 2 prompts so Claude Code, Cursor, OpenCode, and other MCP clients can inspect hardware, manage models/profiles, and delegate local inference
@@ -103,6 +103,7 @@ cargo build --release
 - **Rust** 1.70+ (install via [rustup](https://rustup.rs)) — only needed for building from source
 - **llama.cpp** — **Automatically downloaded** on first run. The correct GPU-accelerated binary (Vulkan/CUDA/ROCm/Metal) is selected based on your hardware. You can also install `llama-server` manually in PATH if you prefer a custom build.
 - **vLLM** — `pip install vllm` (for vLLM backend, requires CUDA or ROCm)
+- **Magnitude** — `curl -fsSL https://magnitude.dev/install.sh | sh` (optional pluggable backend via `magnitude serve`)
 
 #### GPU Support on Linux
 
@@ -629,7 +630,7 @@ Any OTLP-compatible collector works:
 athenas-studio/
 ├── crates/
 │   ├── athenas-core/        # Config, storage, hardware detection, model registry
-│   ├── athenas-inference/   # Backend trait, llama.cpp, vLLM & RemoteBackend implementations
+│   ├── athenas-inference/   # Backend trait, llama.cpp, vLLM, ONNX, Magnitude & RemoteBackend
 │   ├── athenas-hub/         # HuggingFace API client, download manager
 │   ├── athenas-server/      # OpenAI-compatible API server (axum), multi-model manager, OTEL tracing/logs/metrics
 │   ├── athenas-tui/         # Terminal UI (ratatui + crossterm), server panel with multi-model, enterprise configs
@@ -658,7 +659,7 @@ cache_dir = "~/.athenas/cache"
 data_dir = "~/.athenas/data"
 
 [inference]
-default_backend = "auto"        # auto, llama.cpp, vllm
+default_backend = "auto"        # auto, llama.cpp, vllm, onnx, magnitude
 default_gpu_layers = -1         # -1 = all, 0 = CPU only
 gpu_runtime = "auto"            # auto, cuda, rocm, vulkan, metal, cpu
 # gpu_device = 0                # GPU index (0, 1, 2, ...). None = auto
@@ -773,6 +774,13 @@ file_logging = false
 - **Best for:** High-throughput serving, multi-user, PagedAttention
 - **GPU support:** CUDA, ROCm
 - **Install:** `pip install vllm`
+
+### Magnitude
+- **Best for:** Running supported GGUF models through [Magnitude](https://github.com/magnitudedev/magnitude) while keeping Athenas's OpenAI/Anthropic APIs, MCP server, API keys, OTEL, and TUI on top
+- **Install:** `curl -fsSL https://magnitude.dev/install.sh | sh` (Windows: `irm https://magnitude.dev/install.ps1 | iex`)
+- **Usage:** `athenas serve <model> --backend magnitude` or select `magnitude` in the TUI (`Server` / `Settings` tab)
+- **How it works:** Attaches to an already-running `magnitude serve` daemon on `http://127.0.0.1:10100` (override with `ATHENAS_MAGNITUDE_URL`) or starts one automatically, registers the model folder via `magnitude models folders add`, loads/stops models via `magnitude models load/stop`, and proxies chat & SSE streaming to `/inference/v1/chat/completions`.
+- **Notes:** Magnitude runs as a singleton daemon per user and does not expose native `/v1/embeddings` or Clef decision endpoints.
 
 ## CI/CD
 

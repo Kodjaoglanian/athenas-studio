@@ -9,10 +9,11 @@ pub async fn set(key: &str, value: &str) -> Result<()> {
                 "llama.cpp" | "llamacpp" => athenas_core::BackendType::LlamaCpp,
                 "vllm" => athenas_core::BackendType::Vllm,
                 "onnx" => athenas_core::BackendType::Onnx,
+                "magnitude" => athenas_core::BackendType::Magnitude,
                 "auto" => athenas_core::BackendType::Auto,
                 _ => {
                     return Err(athenas_core::AthenasError::InvalidInput(format!(
-                        "Invalid backend: {}. Use llama.cpp, vllm, onnx, or auto",
+                        "Invalid backend: {}. Use llama.cpp, vllm, onnx, magnitude, or auto",
                         value
                     )))
                 }

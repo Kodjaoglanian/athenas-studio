@@ -361,6 +361,8 @@ pub enum BackendType {
     Vllm,
     /// ONNX Runtime backend (`.onnx` files or ONNX model directories)
     Onnx,
+    /// Magnitude local inference runtime (`magnitude serve` on 127.0.0.1:10100)
+    Magnitude,
     Auto,
 }
 
@@ -370,6 +372,7 @@ impl std::fmt::Display for BackendType {
             BackendType::LlamaCpp => write!(f, "llama.cpp"),
             BackendType::Vllm => write!(f, "vllm"),
             BackendType::Onnx => write!(f, "onnx"),
+            BackendType::Magnitude => write!(f, "magnitude"),
             BackendType::Auto => write!(f, "auto"),
         }
     }
@@ -588,16 +591,21 @@ mod tests {
             BackendType::LlamaCpp,
             BackendType::Vllm,
             BackendType::Onnx,
+            BackendType::Magnitude,
             BackendType::Auto,
         ] {
             let s = serde_json::to_string(&b).unwrap();
             let back: BackendType = serde_json::from_str(&s).unwrap();
             assert_eq!(back, b);
         }
-        // ONNX must deserialize from the wire name used by the API.
+        // ONNX and Magnitude must deserialize from the wire names used by the API.
         assert_eq!(
             serde_json::from_str::<BackendType>("\"onnx\"").unwrap(),
             BackendType::Onnx
+        );
+        assert_eq!(
+            serde_json::from_str::<BackendType>("\"magnitude\"").unwrap(),
+            BackendType::Magnitude
         );
     }
 
@@ -605,6 +613,7 @@ mod tests {
     fn backend_type_display() {
         assert_eq!(BackendType::LlamaCpp.to_string(), "llama.cpp");
         assert_eq!(BackendType::Onnx.to_string(), "onnx");
+        assert_eq!(BackendType::Magnitude.to_string(), "magnitude");
         assert_eq!(BackendType::Auto.to_string(), "auto");
     }
 }

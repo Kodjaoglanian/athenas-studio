@@ -1198,7 +1198,7 @@ impl ServerPanelState {
             ConfigField::MetricsEnabled => "Expose /metrics endpoint (Prometheus)",
             ConfigField::CompressionEnabled => "gzip response compression",
             ConfigField::QueueVisibility => "X-Queue-Position headers in responses",
-            ConfigField::Backend => "auto, llama.cpp, or vllm",
+            ConfigField::Backend => "auto, llama.cpp, vllm, onnx, or magnitude",
             ConfigField::GpuRuntime => "auto, cuda, rocm, vulkan, metal, or cpu",
             ConfigField::GpuDevice => "GPU index (0, 1, 2, ...) or 'auto' for default",
             ConfigField::GpuLayers => {
@@ -1393,7 +1393,10 @@ impl ServerPanelState {
                     "llama.cpp" | "llamacpp" | "llama" => BackendType::LlamaCpp,
                     "vllm" => BackendType::Vllm,
                     "onnx" => BackendType::Onnx,
-                    _ => return Err("Must be: auto, llama.cpp, vllm, or onnx".to_string()),
+                    "magnitude" => BackendType::Magnitude,
+                    _ => {
+                        return Err("Must be: auto, llama.cpp, vllm, onnx, or magnitude".to_string())
+                    }
                 };
             }
             ConfigField::GpuRuntime => {

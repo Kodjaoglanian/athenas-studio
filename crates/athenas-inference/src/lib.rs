@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod backend_setup;
 pub mod llama_cpp;
+pub mod magnitude;
 // No ORT binaries for x86_64 macOS or musl; Windows ARM64 is omitted too
 // (BackendFactory errors on Onnx requests on those targets).
 #[cfg(not(any(

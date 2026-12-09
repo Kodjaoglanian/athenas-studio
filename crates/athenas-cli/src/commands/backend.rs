@@ -48,6 +48,18 @@ pub async fn list() -> Result<()> {
         vllm_details,
     ]);
 
+    // Magnitude
+    let magnitude_bin = athenas_inference::magnitude::find_magnitude_binary();
+    let magnitude_details = match &magnitude_bin {
+        Some(path) => format!("CLI at {} (127.0.0.1:10100)", path.display()),
+        None => "Install: curl -fsSL https://magnitude.dev/install.sh | sh".to_string(),
+    };
+    table.add_row(vec![
+        "Magnitude",
+        if magnitude_bin.is_some() { "✓" } else { "✗" },
+        &magnitude_details,
+    ]);
+
     println!("{}", table);
 
     if !hw.gpus.is_empty() {

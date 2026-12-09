@@ -2947,6 +2947,7 @@ impl TuiApp {
             athenas_core::BackendType::LlamaCpp => "llama.cpp",
             athenas_core::BackendType::Vllm => "vllm",
             athenas_core::BackendType::Onnx => "onnx",
+            athenas_core::BackendType::Magnitude => "magnitude",
         };
         let gpu_layers = self.server_panel_state.gpu_layers;
         let gpu_runtime = self.server_panel_state.gpu_runtime.to_string();

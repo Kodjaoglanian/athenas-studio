@@ -317,11 +317,13 @@ impl SettingsState {
                         BackendType::Auto => BackendType::LlamaCpp,
                         BackendType::LlamaCpp => BackendType::Vllm,
                         BackendType::Vllm => BackendType::Onnx,
-                        BackendType::Onnx => BackendType::Auto,
+                        BackendType::Onnx => BackendType::Magnitude,
+                        BackendType::Magnitude => BackendType::Auto,
                     }
                 } else {
                     match self.config.inference.default_backend {
-                        BackendType::Auto => BackendType::Onnx,
+                        BackendType::Auto => BackendType::Magnitude,
+                        BackendType::Magnitude => BackendType::Onnx,
                         BackendType::Onnx => BackendType::Vllm,
                         BackendType::Vllm => BackendType::LlamaCpp,
                         BackendType::LlamaCpp => BackendType::Auto,
@@ -372,8 +374,9 @@ impl SettingsState {
                     "llama.cpp" | "llamacpp" => BackendType::LlamaCpp,
                     "vllm" => BackendType::Vllm,
                     "onnx" => BackendType::Onnx,
+                    "magnitude" => BackendType::Magnitude,
                     "auto" => BackendType::Auto,
-                    _ => return Err("Use: llama.cpp, vllm, onnx, or auto".to_string()),
+                    _ => return Err("Use: llama.cpp, vllm, onnx, magnitude, or auto".to_string()),
                 };
             }
             SettingsField::Device => match value.to_lowercase().as_str() {
@@ -581,7 +584,9 @@ impl SettingsState {
             SettingsField::HfToken => {
                 "Get token at huggingface.co/settings/tokens (leave empty to clear)"
             }
-            SettingsField::Backend => "←/→ or Enter/Space to cycle: auto | llama.cpp | vllm | onnx",
+            SettingsField::Backend => {
+                "←/→ or Enter/Space to cycle: auto | llama.cpp | vllm | onnx | magnitude"
+            }
             SettingsField::Device => "←/→ or Enter/Space to toggle: CPU | GPU",
             SettingsField::GpuRuntime => {
                 "←/→ or Enter/Space to cycle: auto | cuda | rocm | vulkan | metal | cpu"
@@ -708,7 +713,10 @@ mod tests {
         state.toggle_or_cycle_current_dir(false);
         assert_eq!(state.config.inference.default_backend, BackendType::Auto);
         state.toggle_or_cycle_current_dir(false);
-        assert_eq!(state.config.inference.default_backend, BackendType::Onnx);
+        assert_eq!(
+            state.config.inference.default_backend,
+            BackendType::Magnitude
+        );
 
         // GpuRuntime forward & backward cycling
         select_field(&mut state, SettingsField::GpuRuntime);

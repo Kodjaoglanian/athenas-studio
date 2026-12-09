@@ -96,6 +96,9 @@ impl BackendFactory {
             athenas_core::BackendType::Vllm => {
                 Ok(Box::new(crate::vllm::VllmBackend::new(hardware)))
             }
+            athenas_core::BackendType::Magnitude => {
+                Ok(Box::new(crate::magnitude::MagnitudeBackend::new(hardware)))
+            }
             athenas_core::BackendType::Onnx => {
                 #[cfg(not(any(
                     all(target_os = "macos", target_arch = "x86_64"),
@@ -202,5 +205,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(b.name(), "llama.cpp");
+
+        let mag = BackendFactory::create_for_model(
+            BackendType::Magnitude,
+            &hw(),
+            "/nonexistent/model.gguf",
+        )
+        .unwrap();
+        assert_eq!(mag.name(), "magnitude");
     }
 }
