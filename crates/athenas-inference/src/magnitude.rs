@@ -1170,7 +1170,9 @@ mod tests {
             Some("/home/user/.athenas/models/LiquidAI__LFM3-1.7B-GGUF")
         );
         assert_eq!(from_magnitude_cli.unsupported.len(), 1);
-        assert!(from_magnitude_cli.unsupported[0].detail.contains("nanbeige"));
+        assert!(from_magnitude_cli.unsupported[0]
+            .detail
+            .contains("nanbeige"));
     }
 
     #[test]
