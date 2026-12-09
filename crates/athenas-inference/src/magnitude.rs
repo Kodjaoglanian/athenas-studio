@@ -239,7 +239,7 @@ impl MagnitudeBackend {
         }
     }
 
-    async fn list_magnitude_models(&self, bin: Option<&Path>) -> Vec<MagnitudeModelEntry> {
+    async fn list_magnitude_models(&self, bin: Option<&Path>) -> MagnitudeCatalog {
         if let Some(bin_path) = bin {
             if let Ok(output) = tokio::process::Command::new(bin_path)
                 .args(["models", "list", "--json"])
@@ -274,7 +274,7 @@ impl MagnitudeBackend {
             }
         }
 
-        Vec::new()
+        MagnitudeCatalog::default()
     }
 
     async fn cli_load_model(&self, bin: &Path, model_id: &str) -> Result<()> {
@@ -340,53 +340,142 @@ impl MagnitudeBackend {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MagnitudeCatalog {
+    supported: Vec<MagnitudeModelEntry>,
+    unsupported: Vec<MagnitudeUnsupportedEntry>,
+}
+
+impl MagnitudeCatalog {
+    fn is_empty(&self) -> bool {
+        self.supported.is_empty() && self.unsupported.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MagnitudeModelEntry {
     id: String,
     name: Option<String>,
     path: Option<String>,
+    folder: Option<String>,
 }
 
-fn parse_models_list_json(raw: &str) -> Vec<MagnitudeModelEntry> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MagnitudeUnsupportedEntry {
+    id: String,
+    path: Option<String>,
+    folder: Option<String>,
+    detail: String,
+}
+
+fn parse_models_list_json(raw: &str) -> MagnitudeCatalog {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return Vec::new();
+        return MagnitudeCatalog::default();
     };
 
-    let arr = val
+    let supported = val
         .as_array()
         .or_else(|| val.get("models").and_then(|v| v.as_array()))
-        .or_else(|| val.get("data").and_then(|v| v.as_array()));
-
-    let Some(items) = arr else {
-        return Vec::new();
-    };
-
-    items
-        .iter()
-        .filter_map(|item| {
-            let id = item
-                .get("id")
-                .or_else(|| item.get("model_id"))
-                .or_else(|| item.get("slug"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())?;
-            let name = item
-                .get("name")
-                .or_else(|| item.get("display_name"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let path = item
-                .get("path")
-                .or_else(|| item.get("file_path"))
-                .or_else(|| item.get("filepath"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            Some(MagnitudeModelEntry { id, name, path })
+        .or_else(|| val.get("data").and_then(|v| v.as_array()))
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let id = item
+                        .get("modelId")
+                        .or_else(|| item.get("id"))
+                        .or_else(|| item.get("model_id"))
+                        .or_else(|| item.get("slug"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())?;
+                    let name = item
+                        .pointer("/presentation/displayName")
+                        .or_else(|| item.get("displayName"))
+                        .or_else(|| item.get("name"))
+                        .or_else(|| item.get("display_name"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let path = item
+                        .get("path")
+                        .or_else(|| item.get("file_path"))
+                        .or_else(|| item.get("filepath"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let folder = item
+                        .pointer("/origin/source/path")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    Some(MagnitudeModelEntry {
+                        id,
+                        name,
+                        path,
+                        folder,
+                    })
+                })
+                .collect()
         })
-        .collect()
+        .unwrap_or_default();
+
+    let unsupported = val
+        .get("unsupported")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    let id = item
+                        .get("modelId")
+                        .or_else(|| item.get("id"))
+                        .or_else(|| item.get("model_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let path = item
+                        .get("path")
+                        .or_else(|| item.get("file_path"))
+                        .or_else(|| item.get("filepath"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let folder = item
+                        .pointer("/origin/source/path")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let detail = item
+                        .get("detail")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unsupported by Magnitude")
+                        .to_string();
+                    MagnitudeUnsupportedEntry {
+                        id,
+                        path,
+                        folder,
+                        detail,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    MagnitudeCatalog {
+        supported,
+        unsupported,
+    }
 }
 
-fn resolve_magnitude_model_id(candidates: &[MagnitudeModelEntry], model_path: &str) -> String {
+fn local_id_slug(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix("local:")?;
+    rest.split(':').next().filter(|s| !s.is_empty())
+}
+
+fn paths_match(candidate: &str, target_raw: &str, target_canon: Option<&PathBuf>) -> bool {
+    if candidate == target_raw {
+        return true;
+    }
+    target_canon.is_some_and(|tc| std::fs::canonicalize(candidate).ok().as_ref() == Some(tc))
+}
+
+fn find_matched_model_id(catalog: &MagnitudeCatalog, model_path: &str) -> Result<Option<String>> {
     let target_path = Path::new(model_path);
     let target_filename = target_path
         .file_name()
@@ -397,29 +486,83 @@ fn resolve_magnitude_model_id(candidates: &[MagnitudeModelEntry], model_path: &s
         .and_then(|s| s.to_str())
         .unwrap_or(model_path);
     let target_canon = std::fs::canonicalize(target_path).ok();
+    let target_parent = target_path.parent().and_then(|p| p.to_str());
+    let target_parent_canon = target_path
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    let stem_lower = target_stem.to_lowercase();
+    let filename_lower = target_filename.to_lowercase();
+
+    // 0. Check if Magnitude explicitly marked this model as unsupported.
+    if let Some(u) = catalog.unsupported.iter().find(|u| {
+        (!u.id.is_empty() && u.id == model_path)
+            || u.path
+                .as_deref()
+                .is_some_and(|p| paths_match(p, model_path, target_canon.as_ref()))
+            || local_id_slug(&u.id).is_some_and(|slug| slug.to_lowercase() == stem_lower)
+            || (target_parent.is_some()
+                && u.folder.as_deref().is_some_and(|f| {
+                    paths_match(f, target_parent.unwrap_or(""), target_parent_canon.as_ref())
+                })
+                && u.path.as_deref().is_some_and(|p| {
+                    Path::new(p)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.to_lowercase() == stem_lower)
+                }))
+    }) {
+        return Err(AthenasError::Backend(format!(
+            "Magnitude does not support '{}': {}",
+            target_filename, u.detail
+        )));
+    }
+
+    let candidates = &catalog.supported;
 
     // 1. Exact ID match
     if let Some(m) = candidates.iter().find(|m| m.id == model_path) {
-        return m.id.clone();
+        return Ok(Some(m.id.clone()));
     }
 
     // 2. Exact path match (raw or canonicalized)
     if let Some(m) = candidates.iter().find(|m| {
-        m.path.as_deref() == Some(model_path)
-            || target_canon.as_ref().is_some_and(|tc| {
-                m.path
-                    .as_deref()
-                    .and_then(|p| std::fs::canonicalize(p).ok())
-                    .as_ref()
-                    == Some(tc)
-            })
+        m.path
+            .as_deref()
+            .is_some_and(|p| paths_match(p, model_path, target_canon.as_ref()))
     }) {
-        return m.id.clone();
+        return Ok(Some(m.id.clone()));
     }
 
-    // 3. Case-insensitive match on filename or stem against id, name, or entry path stem
-    let stem_lower = target_stem.to_lowercase();
-    let filename_lower = target_filename.to_lowercase();
+    // 3. Magnitude `local:<slug>:<hash>` match against file stem (e.g. `local:lfm3-1.7b-qad-q4_0:...`)
+    if let Some(m) = candidates
+        .iter()
+        .find(|m| local_id_slug(&m.id).is_some_and(|slug| slug.to_lowercase() == stem_lower))
+    {
+        return Ok(Some(m.id.clone()));
+    }
+
+    // 4. Folder match (`origin.source.path` == parent dir of the GGUF)
+    if let Some(parent_str) = target_parent {
+        let in_folder: Vec<&MagnitudeModelEntry> = candidates
+            .iter()
+            .filter(|m| {
+                m.folder
+                    .as_deref()
+                    .is_some_and(|f| paths_match(f, parent_str, target_parent_canon.as_ref()))
+            })
+            .collect();
+        if let Some(m) = in_folder
+            .iter()
+            .find(|m| m.id.to_lowercase().contains(&stem_lower))
+        {
+            return Ok(Some(m.id.clone()));
+        }
+        if in_folder.len() == 1 {
+            return Ok(Some(in_folder[0].id.clone()));
+        }
+    }
+
+    // 5. Case-insensitive match on filename or stem against id, name, or entry path stem
     if let Some(m) = candidates.iter().find(|m| {
         m.id.to_lowercase() == stem_lower
             || m.id.to_lowercase() == filename_lower
@@ -437,14 +580,27 @@ fn resolve_magnitude_model_id(candidates: &[MagnitudeModelEntry], model_path: &s
                         .is_some_and(|s| s.to_lowercase() == stem_lower)
             })
     }) {
-        return m.id.clone();
+        return Ok(Some(m.id.clone()));
     }
 
-    // 4. Fallback: if user passed a filesystem path use its stem, else use raw model ID
+    Ok(None)
+}
+
+fn resolve_magnitude_model_id(catalog: &MagnitudeCatalog, model_path: &str) -> Result<String> {
+    if let Some(matched) = find_matched_model_id(catalog, model_path)? {
+        return Ok(matched);
+    }
+
+    let target_stem = Path::new(model_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(model_path);
+
+    // Fallback: if user passed a filesystem path use its stem, else use raw model ID
     if model_path.contains(std::path::MAIN_SEPARATOR) || model_path.ends_with(".gguf") {
-        target_stem.to_string()
+        Ok(target_stem.to_string())
     } else {
-        model_path.to_string()
+        Ok(model_path.to_string())
     }
 }
 
@@ -603,8 +759,26 @@ impl Backend for MagnitudeBackend {
                 .await;
         }
 
-        let candidates = self.list_magnitude_models(bin.as_deref()).await;
-        let resolved_id = resolve_magnitude_model_id(&candidates, &config.model_path);
+        // Magnitude indexes newly added folders asynchronously; retry briefly so
+        // `local:<slug>:<hash>` (or an `unsupported` diagnosis) has time to appear.
+        let mut resolved_id = None;
+        for attempt in 0..6 {
+            let catalog = self.list_magnitude_models(bin.as_deref()).await;
+            if let Some(matched) = find_matched_model_id(&catalog, &config.model_path)? {
+                resolved_id = Some(matched);
+                break;
+            }
+            if attempt < 5 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+        let resolved_id = match resolved_id {
+            Some(id) => id,
+            None => {
+                let catalog = self.list_magnitude_models(bin.as_deref()).await;
+                resolve_magnitude_model_id(&catalog, &config.model_path)?
+            }
+        };
 
         if let Some(ref bin_path) = bin {
             self.cli_load_model(bin_path, &resolved_id).await?;
@@ -942,62 +1116,142 @@ mod tests {
         let from_array = parse_models_list_json(
             r#"[{"id":"qwen3.5-9b","name":"Qwen 3.5 9B","path":"/models/qwen3.5-9b.gguf"}]"#,
         );
-        assert_eq!(from_array.len(), 1);
-        assert_eq!(from_array[0].id, "qwen3.5-9b");
+        assert_eq!(from_array.supported.len(), 1);
+        assert_eq!(from_array.supported[0].id, "qwen3.5-9b");
         assert_eq!(
-            from_array[0].path.as_deref(),
+            from_array.supported[0].path.as_deref(),
             Some("/models/qwen3.5-9b.gguf")
         );
 
         let from_data = parse_models_list_json(r#"{"object":"list","data":[{"id":"gemma-4"}]}"#);
-        assert_eq!(from_data.len(), 1);
-        assert_eq!(from_data[0].id, "gemma-4");
+        assert_eq!(from_data.supported.len(), 1);
+        assert_eq!(from_data.supported[0].id, "gemma-4");
 
         let from_models =
             parse_models_list_json(r#"{"models":[{"slug":"llama-3","display_name":"Llama 3"}]}"#);
-        assert_eq!(from_models.len(), 1);
-        assert_eq!(from_models[0].id, "llama-3");
-        assert_eq!(from_models[0].name.as_deref(), Some("Llama 3"));
+        assert_eq!(from_models.supported.len(), 1);
+        assert_eq!(from_models.supported[0].id, "llama-3");
+        assert_eq!(from_models.supported[0].name.as_deref(), Some("Llama 3"));
+
+        let from_magnitude_cli = parse_models_list_json(
+            r#"{
+                "models": [{
+                    "modelId": "local:lfm3-1.7b-qad-q4_0:ce7805ce95d4",
+                    "origin": {
+                        "_tag": "Found",
+                        "source": {
+                            "_tag": "Folder",
+                            "path": "/home/user/.athenas/models/LiquidAI__LFM3-1.7B-GGUF"
+                        }
+                    },
+                    "presentation": {
+                        "displayName": "LFM3 1.7B",
+                        "variantLabel": "QAD-Q4_0"
+                    }
+                }],
+                "unsupported": [{
+                    "modelId": "local:nanbeige4.3-3b-aa-q4_k_m:52a1f0e5eee1",
+                    "path": "/home/user/.athenas/models/Nanbeige__Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q4_K_M.gguf",
+                    "detail": "no registered model family recognizes architecture \"nanbeige\""
+                }]
+            }"#,
+        );
+        assert_eq!(from_magnitude_cli.supported.len(), 1);
+        assert_eq!(
+            from_magnitude_cli.supported[0].id,
+            "local:lfm3-1.7b-qad-q4_0:ce7805ce95d4"
+        );
+        assert_eq!(
+            from_magnitude_cli.supported[0].name.as_deref(),
+            Some("LFM3 1.7B")
+        );
+        assert_eq!(
+            from_magnitude_cli.supported[0].folder.as_deref(),
+            Some("/home/user/.athenas/models/LiquidAI__LFM3-1.7B-GGUF")
+        );
+        assert_eq!(from_magnitude_cli.unsupported.len(), 1);
+        assert!(from_magnitude_cli.unsupported[0].detail.contains("nanbeige"));
     }
 
     #[test]
-    fn resolve_model_id_matches_id_path_stem_and_fallback() {
-        let entries = vec![
-            MagnitudeModelEntry {
-                id: "qwen3.5-35b-a3b".to_string(),
-                name: Some("Qwen3.5-35B-A3B-UD-IQ4_XS".to_string()),
-                path: Some("/root/.athenas/models/Qwen3.5-35B-A3B-UD-IQ4_XS.gguf".to_string()),
-            },
-            MagnitudeModelEntry {
-                id: "gemma-4-12b".to_string(),
-                name: None,
-                path: None,
-            },
-        ];
+    fn resolve_model_id_matches_id_path_stem_local_slug_and_unsupported() {
+        let catalog = MagnitudeCatalog {
+            supported: vec![
+                MagnitudeModelEntry {
+                    id: "qwen3.5-35b-a3b".to_string(),
+                    name: Some("Qwen3.5-35B-A3B-UD-IQ4_XS".to_string()),
+                    path: Some("/root/.athenas/models/Qwen3.5-35B-A3B-UD-IQ4_XS.gguf".to_string()),
+                    folder: None,
+                },
+                MagnitudeModelEntry {
+                    id: "local:lfm3-1.7b-qad-q4_0:ce7805ce95d4".to_string(),
+                    name: Some("LFM3 1.7B".to_string()),
+                    path: None,
+                    folder: Some(
+                        "/home/user/.athenas/models/LiquidAI__LFM3-1.7B-GGUF".to_string(),
+                    ),
+                },
+                MagnitudeModelEntry {
+                    id: "gemma-4-12b".to_string(),
+                    name: None,
+                    path: None,
+                    folder: None,
+                },
+            ],
+            unsupported: vec![MagnitudeUnsupportedEntry {
+                id: "local:nanbeige4.3-3b-aa-q4_k_m:52a1f0e5eee1".to_string(),
+                path: Some(
+                    "/home/user/.athenas/models/Nanbeige__Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q4_K_M.gguf"
+                        .to_string(),
+                ),
+                folder: Some(
+                    "/home/user/.athenas/models/Nanbeige__Nanbeige4.3-3B-GGUF".to_string(),
+                ),
+                detail: "no registered model family recognizes architecture \"nanbeige\""
+                    .to_string(),
+            }],
+        };
 
         assert_eq!(
-            resolve_magnitude_model_id(&entries, "gemma-4-12b"),
+            resolve_magnitude_model_id(&catalog, "gemma-4-12b").unwrap(),
             "gemma-4-12b"
         );
         assert_eq!(
             resolve_magnitude_model_id(
-                &entries,
+                &catalog,
                 "/root/.athenas/models/Qwen3.5-35B-A3B-UD-IQ4_XS.gguf"
-            ),
+            )
+            .unwrap(),
             "qwen3.5-35b-a3b"
         );
         assert_eq!(
-            resolve_magnitude_model_id(&entries, "/other/dir/Qwen3.5-35B-A3B-UD-IQ4_XS.gguf"),
+            resolve_magnitude_model_id(&catalog, "/other/dir/Qwen3.5-35B-A3B-UD-IQ4_XS.gguf")
+                .unwrap(),
             "qwen3.5-35b-a3b"
         );
         assert_eq!(
-            resolve_magnitude_model_id(&entries, "unknown-catalog-id"),
+            resolve_magnitude_model_id(
+                &catalog,
+                "/home/user/.athenas/models/LiquidAI__LFM3-1.7B-GGUF/LFM3-1.7B-QAD-Q4_0.gguf"
+            )
+            .unwrap(),
+            "local:lfm3-1.7b-qad-q4_0:ce7805ce95d4"
+        );
+        assert_eq!(
+            resolve_magnitude_model_id(&catalog, "unknown-catalog-id").unwrap(),
             "unknown-catalog-id"
         );
         assert_eq!(
-            resolve_magnitude_model_id(&entries, "/models/Custom-Model-Q4.gguf"),
+            resolve_magnitude_model_id(&catalog, "/models/Custom-Model-Q4.gguf").unwrap(),
             "Custom-Model-Q4"
         );
+
+        let err = resolve_magnitude_model_id(
+            &catalog,
+            "/home/user/.athenas/models/Nanbeige__Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q4_K_M.gguf",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("nanbeige"));
     }
 
     #[test]
