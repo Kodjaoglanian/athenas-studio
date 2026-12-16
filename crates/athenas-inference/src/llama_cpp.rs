@@ -1533,9 +1533,8 @@ impl Backend for LlamaCppBackend {
                     if let Some(ref tc_val) = chunk.tool_calls_delta {
                         if let Some(arr) = tc_val.as_array() {
                             for item in arr {
-                                let idx =
-                                    item.get("index").and_then(|v| v.as_u64()).unwrap_or(0)
-                                        as usize;
+                                let idx = item.get("index").and_then(|v| v.as_u64()).unwrap_or(0)
+                                    as usize;
                                 let entry = tool_calls_map.entry(idx).or_insert_with(|| {
                                     (
                                         format!("call_{}", idx),
@@ -1816,10 +1815,7 @@ impl Backend for LlamaCppBackend {
             .map(serialize_chat_message)
             .collect();
 
-        let mut stop_matcher = request
-            .stop
-            .as_deref()
-            .and_then(StopSequenceMatcher::new);
+        let mut stop_matcher = request.stop.as_deref().and_then(StopSequenceMatcher::new);
         let upstream_stop: &[String] = if stop_matcher.is_some() {
             &[]
         } else {

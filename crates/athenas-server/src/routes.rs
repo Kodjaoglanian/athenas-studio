@@ -1608,11 +1608,8 @@ async fn chat_completions(
                                         "stop".to_string()
                                     }
                                 });
-                                let fallback_public_model = public_model_name(
-                                    "",
-                                    next_model,
-                                    Some(resp.model.clone()),
-                                );
+                                let fallback_public_model =
+                                    public_model_name("", next_model, Some(resp.model.clone()));
                                 let mut choice = serde_json::json!({
                                     "index": 0,
                                     "message": message_json,
