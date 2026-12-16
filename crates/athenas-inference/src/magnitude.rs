@@ -664,6 +664,9 @@ fn build_chat_body(model_id: &str, request: &ChatRequest, stream: bool) -> serde
     if let Some(ref effort) = request.reasoning_effort {
         body["reasoning_effort"] = serde_json::Value::String(effort.clone());
     }
+    if let Some(top_k) = request.top_k {
+        body["top_k"] = serde_json::json!(top_k);
+    }
     if let Some(pp) = request.presence_penalty {
         body["presence_penalty"] = serde_json::json!(pp);
     }
@@ -704,6 +707,14 @@ fn parse_chat_response(
         .filter(|s| !s.is_empty() && *s != "null")
         .map(String::from);
 
+    let stop_reason = result
+        .pointer("/choices/0/stop_reason")
+        .or_else(|| result.pointer("/choices/0/stopping_word"))
+        .or_else(|| result.get("stopping_word"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && *s != "null")
+        .map(String::from);
+
     let usage = result.get("usage");
     let prompt_tokens = usage
         .and_then(|u| u.get("prompt_tokens"))
@@ -732,6 +743,7 @@ fn parse_chat_response(
         reasoning_content,
         tool_calls,
         finish_reason,
+        stop_reason,
     }
 }
 
@@ -878,6 +890,7 @@ impl Backend for MagnitudeBackend {
         let mut stream = resp.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
         let mut last_finish_reason: Option<String> = None;
+        let mut last_stop_reason: Option<String> = None;
         let mut last_stats: Option<InferenceStats> = None;
 
         while let Some(chunk_result) = stream.next().await {
@@ -903,6 +916,7 @@ impl Backend for MagnitudeBackend {
                             stats: last_stats,
                             tool_calls_delta: None,
                             finish_reason: last_finish_reason,
+                            stop_reason: last_stop_reason,
                             error: None,
                         })
                         .await;
@@ -996,6 +1010,15 @@ impl Backend for MagnitudeBackend {
                     {
                         last_finish_reason = Some(reason.to_string());
                     }
+                    if let Some(sr) = json
+                        .pointer("/choices/0/stop_reason")
+                        .or_else(|| json.pointer("/choices/0/stopping_word"))
+                        .or_else(|| json.get("stopping_word"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty() && *s != "null")
+                    {
+                        last_stop_reason = Some(sr.to_string());
+                    }
                 }
             }
         }
@@ -1008,6 +1031,7 @@ impl Backend for MagnitudeBackend {
                 stats: last_stats,
                 tool_calls_delta: None,
                 finish_reason: last_finish_reason,
+                stop_reason: last_stop_reason,
                 error: None,
             })
             .await;
@@ -1022,6 +1046,7 @@ impl Backend for MagnitudeBackend {
             messages: vec![ChatMessage::user(request.prompt)],
             temperature: request.temperature,
             top_p: request.top_p,
+            top_k: request.top_k,
             max_tokens: request.max_tokens,
             stream: false,
             stop: request.stop,
@@ -1035,6 +1060,7 @@ impl Backend for MagnitudeBackend {
             model: resp.model,
             text: resp.message.content.as_text(),
             stats: resp.stats,
+            stop_reason: resp.stop_reason,
         })
     }
 

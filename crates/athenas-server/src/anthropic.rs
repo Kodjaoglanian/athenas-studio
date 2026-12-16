@@ -21,6 +21,7 @@ pub struct AnthropicMessagesRequest {
     pub messages: Vec<AnthropicMessage>,
     #[serde(default)]
     pub system: Option<AnthropicSystem>,
+    #[serde(default)]
     pub max_tokens: u32,
     #[serde(default)]
     pub stream: Option<bool>,
@@ -83,9 +84,16 @@ pub fn anthropic_error(status: StatusCode, err_type: &str, message: &str) -> Res
 }
 
 /// Map an internal OpenAI-style `finish_reason` to an Anthropic `stop_reason`.
-pub fn map_stop_reason(finish_reason: Option<&str>, has_tool_calls: bool) -> &'static str {
+pub fn map_stop_reason(
+    finish_reason: Option<&str>,
+    has_tool_calls: bool,
+    has_stop_sequence: bool,
+) -> &'static str {
     if has_tool_calls {
         return "tool_use";
+    }
+    if has_stop_sequence {
+        return "stop_sequence";
     }
     match finish_reason {
         Some("tool_calls") | Some("function_call") => "tool_use",
@@ -315,7 +323,11 @@ pub fn anthropic_to_chat_request(req: &AnthropicMessagesRequest) -> ChatRequest 
         messages,
         temperature: req.temperature,
         top_p: req.top_p,
-        max_tokens: Some(req.max_tokens),
+        max_tokens: if req.max_tokens > 0 {
+            Some(req.max_tokens)
+        } else {
+            None
+        },
         stream: req.stream.unwrap_or(false),
         stop: req.stop_sequences.clone(),
         seed: None,
@@ -381,7 +393,11 @@ pub fn build_anthropic_response(
         }));
     }
 
-    let stop_reason = map_stop_reason(resp.finish_reason.as_deref(), has_tool_calls);
+    let stop_reason = map_stop_reason(
+        resp.finish_reason.as_deref(),
+        has_tool_calls,
+        resp.stop_reason.is_some(),
+    );
 
     serde_json::json!({
         "id": msg_id,
@@ -390,7 +406,7 @@ pub fn build_anthropic_response(
         "model": model,
         "content": content,
         "stop_reason": stop_reason,
-        "stop_sequence": null,
+        "stop_sequence": resp.stop_reason,
         "usage": {
             "input_tokens": resp.stats.tokens_prompt,
             "output_tokens": resp.stats.tokens_generated,
@@ -474,6 +490,7 @@ mod tests {
                 },
             }]),
             finish_reason: Some("tool_calls".to_string()),
+            stop_reason: None,
         };
 
         let out = build_anthropic_response("msg_123", "local", &resp);
@@ -488,5 +505,24 @@ mod tests {
         assert_eq!(blocks[1]["type"], "text");
         assert_eq!(blocks[2]["type"], "tool_use");
         assert_eq!(blocks[2]["input"]["path"], "a.rs");
+
+        // Stop sequence mapping
+        let stopped = ChatResponse {
+            model: "local".to_string(),
+            message: ChatMessage::assistant("1 2 3 4 "),
+            reasoning_content: None,
+            stats: InferenceStats {
+                tokens_prompt: 10,
+                tokens_generated: 5,
+                time_total_ms: 100,
+                tokens_per_second: 50.0,
+            },
+            tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            stop_reason: Some("5".to_string()),
+        };
+        let stopped_out = build_anthropic_response("msg_456", "local", &stopped);
+        assert_eq!(stopped_out["stop_reason"], "stop_sequence");
+        assert_eq!(stopped_out["stop_sequence"], "5");
     }
 }

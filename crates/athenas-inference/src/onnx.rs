@@ -995,6 +995,7 @@ impl Backend for OnnxBackend {
                     reasoning_content: None,
                     tool_calls: None,
                     finish_reason: Some("stop".to_string()),
+                    stop_reason: None,
                 })
             })
         })
@@ -1078,6 +1079,7 @@ impl Backend for OnnxBackend {
                     model: request.model.clone(),
                     text,
                     stats,
+                    stop_reason: None,
                 })
             })
         })

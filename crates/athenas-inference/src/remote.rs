@@ -154,6 +154,11 @@ impl Backend for RemoteBackend {
                     .collect::<Vec<_>>()
             });
 
+        let stop_reason = v
+            .pointer("/choices/0/stop_reason")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         let reasoning_content = if !reasoning.is_empty() {
             Some(reasoning.to_string())
         } else {
@@ -166,6 +171,7 @@ impl Backend for RemoteBackend {
             reasoning_content,
             tool_calls,
             finish_reason: finish,
+            stop_reason,
         })
     }
 
@@ -289,6 +295,11 @@ impl Backend for RemoteBackend {
                                 time_total_ms: 0,
                                 tokens_per_second: 0.0,
                             });
+                            let stop_reason = json
+                                .pointer("/choices/0/stop_reason")
+                                .and_then(|s| s.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(String::from);
                             let _ = tx
                                 .send(StreamChunk {
                                     text: String::new(),
@@ -297,6 +308,7 @@ impl Backend for RemoteBackend {
                                     stats,
                                     tool_calls_delta: None,
                                     finish_reason: Some(reason.to_string()),
+                                    stop_reason,
                                     error: None,
                                 })
                                 .await;
@@ -359,10 +371,16 @@ impl Backend for RemoteBackend {
             time_total_ms: 0,
             tokens_per_second: 0.0,
         };
+        let stop_reason = v
+            .pointer("/choices/0/stop_reason")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         Ok(CompletionResponse {
             model: self.model_name.clone(),
             text,
             stats,
+            stop_reason,
         })
     }
 

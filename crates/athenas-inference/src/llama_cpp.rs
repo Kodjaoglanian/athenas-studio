@@ -1485,6 +1485,131 @@ impl Backend for LlamaCppBackend {
             ));
         }
 
+        // llama-server's /v1/chat/completions strips matched stop strings without
+        // reporting which one triggered. When stop strings are requested, stream
+        // through our incremental StopSequenceMatcher so we cancel upstream
+        // immediately on hit and return the exact `stop_reason`.
+        let has_stop_strings = request
+            .stop
+            .as_ref()
+            .is_some_and(|s| s.iter().any(|item| !item.is_empty()));
+        if has_stop_strings {
+            let (tx, mut rx) = mpsc::channel::<StreamChunk>(64);
+            let mut stream_req = request.clone();
+            stream_req.stream = true;
+            let stream_fut = self.chat_stream(stream_req, tx);
+            let collect_fut = async {
+                let mut content = String::new();
+                let mut reasoning = String::new();
+                let mut stats = InferenceStats::default();
+                let mut finish_reason: Option<String> = None;
+                let mut stop_reason: Option<String> = None;
+                let mut tool_calls_map: std::collections::BTreeMap<
+                    usize,
+                    (String, String, String, String),
+                > = std::collections::BTreeMap::new();
+
+                while let Some(chunk) = rx.recv().await {
+                    if let Some(err) = chunk.error {
+                        return Err(AthenasError::Backend(err));
+                    }
+                    if chunk.done {
+                        if let Some(s) = chunk.stats {
+                            stats = s;
+                        }
+                        if chunk.finish_reason.is_some() {
+                            finish_reason = chunk.finish_reason;
+                        }
+                        if chunk.stop_reason.is_some() {
+                            stop_reason = chunk.stop_reason;
+                        }
+                        break;
+                    }
+                    if chunk.is_reasoning {
+                        reasoning.push_str(&chunk.text);
+                    } else if !chunk.text.is_empty() {
+                        content.push_str(&chunk.text);
+                    }
+                    if let Some(ref tc_val) = chunk.tool_calls_delta {
+                        if let Some(arr) = tc_val.as_array() {
+                            for item in arr {
+                                let idx =
+                                    item.get("index").and_then(|v| v.as_u64()).unwrap_or(0)
+                                        as usize;
+                                let entry = tool_calls_map.entry(idx).or_insert_with(|| {
+                                    (
+                                        format!("call_{}", idx),
+                                        "function".to_string(),
+                                        String::new(),
+                                        String::new(),
+                                    )
+                                });
+                                if let Some(id) = item
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    entry.0 = id.to_string();
+                                }
+                                if let Some(ct) = item
+                                    .get("type")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    entry.1 = ct.to_string();
+                                }
+                                if let Some(name) = item
+                                    .pointer("/function/name")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    entry.2.push_str(name);
+                                }
+                                if let Some(args) =
+                                    item.pointer("/function/arguments").and_then(|v| v.as_str())
+                                {
+                                    entry.3.push_str(args);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let tool_calls = if tool_calls_map.is_empty() {
+                    None
+                } else {
+                    Some(
+                        tool_calls_map
+                            .into_values()
+                            .map(|(id, call_type, name, arguments)| crate::types::ToolCall {
+                                id,
+                                call_type,
+                                function: crate::types::ToolCallFunction { name, arguments },
+                            })
+                            .collect(),
+                    )
+                };
+
+                Ok(ChatResponse {
+                    model: self.model_name.clone(),
+                    message: ChatMessage::assistant(content),
+                    stats,
+                    reasoning_content: if reasoning.is_empty() {
+                        None
+                    } else {
+                        Some(reasoning)
+                    },
+                    tool_calls,
+                    finish_reason,
+                    stop_reason,
+                })
+            };
+
+            let (stream_res, collected) = tokio::join!(stream_fut, collect_fut);
+            stream_res?;
+            return collected;
+        }
+
         let messages: Vec<serde_json::Value> = request
             .messages
             .iter()
@@ -1576,7 +1701,7 @@ impl Backend for LlamaCppBackend {
             .get("choices")
             .and_then(|c| c.get(0))
             .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("reasoning_content"))
+            .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(String::from);
@@ -1651,6 +1776,14 @@ impl Backend for LlamaCppBackend {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
+        let stop_reason = result
+            .pointer("/choices/0/stop_reason")
+            .or_else(|| result.pointer("/choices/0/stopping_word"))
+            .or_else(|| result.get("stopping_word"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && *s != "null")
+            .map(String::from);
+
         Ok(ChatResponse {
             model: self.model_name.clone(),
             message: ChatMessage::assistant(content),
@@ -1658,6 +1791,7 @@ impl Backend for LlamaCppBackend {
             reasoning_content,
             tool_calls,
             finish_reason,
+            stop_reason,
         })
     }
 
@@ -1682,13 +1816,23 @@ impl Backend for LlamaCppBackend {
             .map(serialize_chat_message)
             .collect();
 
+        let mut stop_matcher = request
+            .stop
+            .as_deref()
+            .and_then(StopSequenceMatcher::new);
+        let upstream_stop: &[String] = if stop_matcher.is_some() {
+            &[]
+        } else {
+            request.stop.as_deref().unwrap_or(&[])
+        };
+
         let mut body = serde_json::json!({
             "model": self.model_name,
             "messages": messages,
             "stream": true,
             "stream_options": {"include_usage": true},
             "timings_per_token": true,
-            "stop": request.stop.as_deref().unwrap_or(&[]),
+            "stop": upstream_stop,
         });
         apply_sampler_params(&mut body, &request, &self.sampler_defaults);
         apply_reasoning_overrides(
@@ -1751,9 +1895,13 @@ impl Backend for LlamaCppBackend {
         use futures::StreamExt;
         let mut stream = resp.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
-        let mut full_text = String::new();
         let start_time = std::time::Instant::now();
         let mut token_count: u32 = 0;
+        let mut observed_prompt_tokens: u32 = 0;
+        let mut observed_completion_tokens: u32 = 0;
+        let mut observed_tps: f32 = 0.0;
+        let mut last_finish_reason: Option<String> = None;
+        let mut last_stop_reason: Option<String> = None;
 
         while let Some(chunk_result) = stream.next().await {
             match chunk_result {
@@ -1766,9 +1914,29 @@ impl Backend for LlamaCppBackend {
                     // gracefully instead of returning an error. Small models
                     // may only produce reasoning before the connection drops.
                     if token_count > 0 {
+                        if let Some(ref mut matcher) = stop_matcher {
+                            let tail = matcher.flush();
+                            if !tail.is_empty() {
+                                let _ = tx
+                                    .send(StreamChunk {
+                                        text: tail,
+                                        done: false,
+                                        is_reasoning: false,
+                                        ..Default::default()
+                                    })
+                                    .await;
+                            }
+                        }
                         let elapsed = start_time.elapsed().as_secs_f32();
-                        let tps = if elapsed > 0.0 {
-                            token_count as f32 / elapsed
+                        let tokens_generated = if observed_completion_tokens > 0 {
+                            observed_completion_tokens
+                        } else {
+                            token_count
+                        };
+                        let tps = if observed_tps > 0.0 {
+                            observed_tps
+                        } else if elapsed > 0.0 {
+                            tokens_generated as f32 / elapsed
                         } else {
                             0.0
                         };
@@ -1778,11 +1946,13 @@ impl Backend for LlamaCppBackend {
                                 done: true,
                                 is_reasoning: false,
                                 stats: Some(InferenceStats {
-                                    tokens_generated: token_count,
-                                    tokens_prompt: 0,
+                                    tokens_generated,
+                                    tokens_prompt: observed_prompt_tokens,
                                     time_total_ms: (elapsed * 1000.0) as u64,
                                     tokens_per_second: tps,
                                 }),
+                                finish_reason: last_finish_reason,
+                                stop_reason: last_stop_reason,
                                 ..Default::default()
                             })
                             .await;
@@ -1802,9 +1972,29 @@ impl Backend for LlamaCppBackend {
 
                 let data = &line[6..];
                 if data == "[DONE]" {
+                    if let Some(ref mut matcher) = stop_matcher {
+                        let tail = matcher.flush();
+                        if !tail.is_empty() {
+                            let _ = tx
+                                .send(StreamChunk {
+                                    text: tail,
+                                    done: false,
+                                    is_reasoning: false,
+                                    ..Default::default()
+                                })
+                                .await;
+                        }
+                    }
                     let elapsed = start_time.elapsed().as_secs_f32();
-                    let tps = if elapsed > 0.0 {
-                        token_count as f32 / elapsed
+                    let tokens_generated = if observed_completion_tokens > 0 {
+                        observed_completion_tokens
+                    } else {
+                        token_count
+                    };
+                    let tps = if observed_tps > 0.0 {
+                        observed_tps
+                    } else if elapsed > 0.0 {
+                        tokens_generated as f32 / elapsed
                     } else {
                         0.0
                     };
@@ -1814,11 +2004,13 @@ impl Backend for LlamaCppBackend {
                             done: true,
                             is_reasoning: false,
                             stats: Some(InferenceStats {
-                                tokens_generated: token_count,
-                                tokens_prompt: 0,
+                                tokens_generated,
+                                tokens_prompt: observed_prompt_tokens,
                                 time_total_ms: (elapsed * 1000.0) as u64,
                                 tokens_per_second: tps,
                             }),
+                            finish_reason: last_finish_reason,
+                            stop_reason: last_stop_reason,
                             ..Default::default()
                         })
                         .await;
@@ -1839,6 +2031,16 @@ impl Backend for LlamaCppBackend {
                         }
                         return Err(AthenasError::Backend(err_msg));
                     }
+
+                    // Capture prompt/completion token counts and timings from every
+                    // chunk (including llama-server's trailing `choices: []` usage chunk).
+                    update_stream_usage_from_chunk(
+                        &json,
+                        &mut observed_prompt_tokens,
+                        &mut observed_completion_tokens,
+                        &mut observed_tps,
+                    );
+
                     let choices = json.get("choices").and_then(|c| c.get(0));
                     let delta = choices.and_then(|c| c.get("delta"));
 
@@ -1851,7 +2053,7 @@ impl Backend for LlamaCppBackend {
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     let reasoning = delta
-                        .and_then(|d| d.get("reasoning_content"))
+                        .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
 
@@ -1872,7 +2074,7 @@ impl Backend for LlamaCppBackend {
                                 is_reasoning: true,
                                 stats: Some(InferenceStats {
                                     tokens_generated: token_count,
-                                    tokens_prompt: 0,
+                                    tokens_prompt: observed_prompt_tokens,
                                     time_total_ms: (elapsed * 1000.0) as u64,
                                     tokens_per_second: tps,
                                 }),
@@ -1885,9 +2087,8 @@ impl Backend for LlamaCppBackend {
                         }
                     }
 
-                    // Send actual content tokens
+                    // Send actual content tokens (filtered through StopSequenceMatcher if active)
                     if !content.is_empty() {
-                        full_text.push_str(content);
                         token_count += 1;
                         let elapsed = start_time.elapsed().as_secs_f32();
                         let tps = if elapsed > 0.0 {
@@ -1895,22 +2096,58 @@ impl Backend for LlamaCppBackend {
                         } else {
                             0.0
                         };
-                        if tx
-                            .send(StreamChunk {
-                                text: content.to_string(),
-                                done: false,
-                                is_reasoning: false,
-                                stats: Some(InferenceStats {
-                                    tokens_generated: token_count,
-                                    tokens_prompt: 0,
-                                    time_total_ms: (elapsed * 1000.0) as u64,
-                                    tokens_per_second: tps,
-                                }),
-                                ..Default::default()
-                            })
-                            .await
-                            .is_err()
+                        let (emit_text, matched_stop) = match stop_matcher.as_mut() {
+                            Some(matcher) => matcher.push(content),
+                            None => (content.to_string(), None),
+                        };
+                        if !emit_text.is_empty()
+                            && tx
+                                .send(StreamChunk {
+                                    text: emit_text,
+                                    done: false,
+                                    is_reasoning: false,
+                                    stats: Some(InferenceStats {
+                                        tokens_generated: token_count,
+                                        tokens_prompt: observed_prompt_tokens,
+                                        time_total_ms: (elapsed * 1000.0) as u64,
+                                        tokens_per_second: tps,
+                                    }),
+                                    ..Default::default()
+                                })
+                                .await
+                                .is_err()
                         {
+                            return Ok(());
+                        }
+                        if let Some(matched) = matched_stop {
+                            let tokens_generated = if observed_completion_tokens > 0 {
+                                observed_completion_tokens
+                            } else {
+                                token_count
+                            };
+                            let final_tps = if observed_tps > 0.0 {
+                                observed_tps
+                            } else {
+                                tps
+                            };
+                            let _ = tx
+                                .send(StreamChunk {
+                                    text: String::new(),
+                                    done: true,
+                                    is_reasoning: false,
+                                    stats: Some(InferenceStats {
+                                        tokens_generated,
+                                        tokens_prompt: observed_prompt_tokens,
+                                        time_total_ms: (elapsed * 1000.0) as u64,
+                                        tokens_per_second: final_tps,
+                                    }),
+                                    tool_calls_delta: None,
+                                    finish_reason: Some("stop".to_string()),
+                                    stop_reason: Some(matched),
+                                    error: None,
+                                })
+                                .await;
+                            // Dropping `stream` cancels further upstream generation immediately.
                             return Ok(());
                         }
                     }
@@ -1934,12 +2171,13 @@ impl Backend for LlamaCppBackend {
                                 is_reasoning: false,
                                 stats: Some(InferenceStats {
                                     tokens_generated: token_count,
-                                    tokens_prompt: 0,
+                                    tokens_prompt: observed_prompt_tokens,
                                     time_total_ms: (elapsed * 1000.0) as u64,
                                     tokens_per_second: tps,
                                 }),
                                 tool_calls_delta: Some(tool_calls.clone()),
                                 finish_reason: None,
+                                stop_reason: None,
                                 error: None,
                             })
                             .await
@@ -1949,65 +2187,51 @@ impl Backend for LlamaCppBackend {
                         }
                     }
 
-                    // Check finish_reason
-                    let finish = json
-                        .get("choices")
-                        .and_then(|c| c.get(0))
+                    // Record finish_reason / stop_reason, but keep reading so we don't
+                    // miss llama-server's trailing `choices: [], usage: {...}` chunk
+                    // right before `data: [DONE]`.
+                    if let Some(reason) = choices
                         .and_then(|c| c.get("finish_reason"))
-                        .and_then(|v| v.as_str());
-                    if let Some(reason) = finish {
-                        if !reason.is_empty() && reason != "null" {
-                            let usage = json.get("usage");
-                            let elapsed = start_time.elapsed().as_secs_f32();
-                            // Try server-reported tps first, fallback to our calculation
-                            let tps = usage
-                                .and_then(|u| u.get("timings"))
-                                .and_then(|t| t.get("tokens_per_second"))
-                                .and_then(|v| v.as_f64())
-                                .map(|v| v as f32)
-                                .unwrap_or_else(|| {
-                                    if elapsed > 0.0 {
-                                        token_count as f32 / elapsed
-                                    } else {
-                                        0.0
-                                    }
-                                });
-                            let tokens_generated = usage
-                                .and_then(|u| u.get("completion_tokens"))
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(token_count as u64)
-                                as u32;
-                            let tokens_prompt = usage
-                                .and_then(|u| u.get("prompt_tokens"))
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0)
-                                as u32;
-                            let _ = tx
-                                .send(StreamChunk {
-                                    text: String::new(),
-                                    done: true,
-                                    is_reasoning: false,
-                                    stats: Some(InferenceStats {
-                                        tokens_generated,
-                                        tokens_prompt,
-                                        time_total_ms: (elapsed * 1000.0) as u64,
-                                        tokens_per_second: tps,
-                                    }),
-                                    tool_calls_delta: None,
-                                    finish_reason: Some(reason.to_string()),
-                                    error: None,
-                                })
-                                .await;
-                            return Ok(());
-                        }
+                        .and_then(|v| v.as_str())
+                        .filter(|r| !r.is_empty() && *r != "null")
+                    {
+                        last_finish_reason = Some(reason.to_string());
+                    }
+                    if let Some(sr) = choices
+                        .and_then(|c| c.get("stop_reason").or_else(|| c.get("stopping_word")))
+                        .or_else(|| json.get("stopping_word"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty() && *s != "null")
+                    {
+                        last_stop_reason = Some(sr.to_string());
                     }
                 }
             }
         }
 
+        if let Some(ref mut matcher) = stop_matcher {
+            let tail = matcher.flush();
+            if !tail.is_empty() {
+                let _ = tx
+                    .send(StreamChunk {
+                        text: tail,
+                        done: false,
+                        is_reasoning: false,
+                        ..Default::default()
+                    })
+                    .await;
+            }
+        }
         let elapsed = start_time.elapsed().as_secs_f32();
-        let tps = if elapsed > 0.0 {
-            token_count as f32 / elapsed
+        let tokens_generated = if observed_completion_tokens > 0 {
+            observed_completion_tokens
+        } else {
+            token_count
+        };
+        let tps = if observed_tps > 0.0 {
+            observed_tps
+        } else if elapsed > 0.0 {
+            tokens_generated as f32 / elapsed
         } else {
             0.0
         };
@@ -2017,11 +2241,13 @@ impl Backend for LlamaCppBackend {
                 done: true,
                 is_reasoning: false,
                 stats: Some(InferenceStats {
-                    tokens_generated: token_count,
-                    tokens_prompt: 0,
+                    tokens_generated,
+                    tokens_prompt: observed_prompt_tokens,
                     time_total_ms: (elapsed * 1000.0) as u64,
                     tokens_per_second: tps,
                 }),
+                finish_reason: last_finish_reason,
+                stop_reason: last_stop_reason,
                 ..Default::default()
             })
             .await;
@@ -2050,6 +2276,9 @@ impl Backend for LlamaCppBackend {
             "stop": request.stop.as_deref().unwrap_or(&[]),
         });
 
+        if let Some(top_k) = request.top_k.or(self.sampler_defaults.top_k) {
+            body["top_k"] = serde_json::json!(top_k);
+        }
         if let Some(ref grammar) = request.grammar {
             body["grammar"] = serde_json::Value::String(grammar.clone());
         }
@@ -2112,6 +2341,12 @@ impl Backend for LlamaCppBackend {
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
 
+        let stop_reason = result
+            .get("stopping_word")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
         Ok(CompletionResponse {
             model: self.model_name.clone(),
             text: content,
@@ -2121,6 +2356,7 @@ impl Backend for LlamaCppBackend {
                 time_total_ms: time_ms,
                 tokens_per_second: tps,
             },
+            stop_reason,
         })
     }
 
@@ -2134,6 +2370,7 @@ impl Backend for LlamaCppBackend {
             messages: vec![ChatMessage::user(&request.prompt)],
             temperature: request.temperature,
             top_p: request.top_p,
+            top_k: request.top_k,
             max_tokens: request.max_tokens,
             stream: true,
             stop: request.stop.clone(),
@@ -2661,6 +2898,130 @@ fn find_free_port() -> u16 {
         .unwrap_or(9090)
 }
 
+/// Incremental UTF-8-safe stop-sequence matcher with minimal suffix holdback.
+///
+/// `llama-server`'s `/v1/chat/completions` strips matched stop strings without
+/// reporting which one triggered. Matching stop sequences here lets Athenas
+/// cancel upstream generation immediately and report the exact `stop_reason`
+/// (vLLM-compatible) in both streaming and non-streaming responses.
+struct StopSequenceMatcher {
+    stops: Vec<String>,
+    max_holdback: usize,
+    pending: String,
+}
+
+impl StopSequenceMatcher {
+    fn new(stops: &[String]) -> Option<Self> {
+        let stops: Vec<String> = stops.iter().filter(|s| !s.is_empty()).cloned().collect();
+        if stops.is_empty() {
+            return None;
+        }
+        let max_holdback = stops
+            .iter()
+            .map(|s| s.len().saturating_sub(1))
+            .max()
+            .unwrap_or(0);
+        Some(Self {
+            stops,
+            max_holdback,
+            pending: String::new(),
+        })
+    }
+
+    /// Push a new content delta. Returns `(safe_text_to_emit, matched_stop_sequence)`.
+    fn push(&mut self, delta: &str) -> (String, Option<String>) {
+        self.pending.push_str(delta);
+
+        let mut best: Option<(usize, usize, &str)> = None;
+        for s in &self.stops {
+            if let Some(pos) = self.pending.find(s.as_str()) {
+                let replace = match best {
+                    None => true,
+                    Some((bpos, blen, _)) => pos < bpos || (pos == bpos && s.len() > blen),
+                };
+                if replace {
+                    best = Some((pos, s.len(), s.as_str()));
+                }
+            }
+        }
+
+        if let Some((pos, _, matched)) = best {
+            let emit = self.pending[..pos].to_string();
+            let matched = matched.to_string();
+            self.pending.clear();
+            return (emit, Some(matched));
+        }
+
+        if self.pending.len() <= self.max_holdback {
+            return (String::new(), None);
+        }
+
+        let mut split_at = self.pending.len() - self.max_holdback;
+        while split_at > 0 && !self.pending.is_char_boundary(split_at) {
+            split_at -= 1;
+        }
+        if split_at == 0 {
+            return (String::new(), None);
+        }
+        let tail = self.pending.split_off(split_at);
+        let emit = std::mem::replace(&mut self.pending, tail);
+        (emit, None)
+    }
+
+    /// Flush any held-back bytes at stream end when no stop sequence matched.
+    fn flush(&mut self) -> String {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Extract prompt/completion token counts and throughput from a `llama-server`
+/// SSE JSON chunk (both per-token `timings` and the trailing `choices: []` `usage` chunk).
+fn update_stream_usage_from_chunk(
+    json: &serde_json::Value,
+    prompt_tokens: &mut u32,
+    completion_tokens: &mut u32,
+    tps: &mut f32,
+) {
+    if let Some(t) = json.get("timings").filter(|v| v.is_object()) {
+        let cache_n = t.get("cache_n").and_then(|v| v.as_u64()).unwrap_or(0);
+        let prompt_n = t.get("prompt_n").and_then(|v| v.as_u64()).unwrap_or(0);
+        if cache_n + prompt_n > 0 {
+            *prompt_tokens = (cache_n + prompt_n) as u32;
+        }
+        if let Some(pn) = t
+            .get("predicted_n")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+        {
+            *completion_tokens = pn as u32;
+        }
+        if let Some(rate) = t
+            .get("predicted_per_second")
+            .or_else(|| t.get("tokens_per_second"))
+            .and_then(|v| v.as_f64())
+            .filter(|&r| r > 0.0)
+        {
+            *tps = rate as f32;
+        }
+    }
+    if let Some(u) = json.get("usage").filter(|v| v.is_object()) {
+        if let Some(pt) = u
+            .get("prompt_tokens")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+        {
+            *prompt_tokens = pt as u32;
+        }
+        if let Some(ct) = u
+            .get("completion_tokens")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+        {
+            *completion_tokens = ct as u32;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3113,5 +3474,59 @@ mod tests {
             args_of(&dio_cfg, no_dio_caps),
             vec!["--load-mode", "mmap", "--cpu-moe"]
         );
+    }
+
+    #[test]
+    fn stop_sequence_matcher_handles_split_chunks_tiebreaks_and_utf8() {
+        // Multi-char stop split across chunks
+        let mut m = StopSequenceMatcher::new(&["</tool>".to_string(), "END".to_string()]).unwrap();
+        let mut out = String::new();
+        for part in ["Olá ", "mundo", "<", "/to", "ol>ignored"] {
+            let (emit, hit) = m.push(part);
+            out.push_str(&emit);
+            if let Some(matched) = hit {
+                assert_eq!(matched, "</tool>");
+                assert_eq!(out, "Olá mundo");
+                return;
+            }
+        }
+        panic!("expected </tool> to match");
+    }
+
+    #[test]
+    fn stop_sequence_matcher_flushes_tail_when_unmatched() {
+        let mut m = StopSequenceMatcher::new(&["STOP".to_string()]).unwrap();
+        let (a, hit_a) = m.push("hello ST");
+        assert!(hit_a.is_none());
+        let (b, hit_b) = m.push("O!");
+        assert!(hit_b.is_none());
+        let tail = m.flush();
+        assert_eq!(format!("{}{}{}", a, b, tail), "hello STO!");
+    }
+
+    #[test]
+    fn update_stream_usage_captures_timings_and_trailing_usage_chunk() {
+        let mut pt = 0u32;
+        let mut ct = 0u32;
+        let mut tps = 0.0f32;
+
+        // Per-token chunk with cached prompt + new prompt tokens
+        let c1 = serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": null}],
+            "timings": {"cache_n": 56, "prompt_n": 1, "predicted_n": 1, "predicted_per_second": 24.5}
+        });
+        update_stream_usage_from_chunk(&c1, &mut pt, &mut ct, &mut tps);
+        assert_eq!(pt, 57);
+        assert_eq!(ct, 1);
+        assert!((tps - 24.5).abs() < 0.01);
+
+        // Trailing OpenAI include_usage chunk (choices: [])
+        let c2 = serde_json::json!({
+            "choices": [],
+            "usage": {"prompt_tokens": 57, "completion_tokens": 23, "total_tokens": 80}
+        });
+        update_stream_usage_from_chunk(&c2, &mut pt, &mut ct, &mut tps);
+        assert_eq!(pt, 57);
+        assert_eq!(ct, 23);
     }
 }

@@ -192,14 +192,19 @@ pub struct ChatResponse {
     /// Finish reason: "stop", "tool_calls", "length", etc.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
+    /// Exact stop sequence that halted generation, if stopped by a `stop` string (vLLM-compatible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompletionRequest {
     pub model: String,
     pub prompt: String,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
     pub max_tokens: Option<u32>,
     pub stream: bool,
     pub stop: Option<Vec<String>>,
@@ -217,6 +222,9 @@ pub struct CompletionResponse {
     pub model: String,
     pub text: String,
     pub stats: InferenceStats,
+    /// Exact stop sequence that halted generation, if stopped by a `stop` string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -241,6 +249,9 @@ pub struct StreamChunk {
     /// Final finish reason on the terminating chunk ("stop", "tool_calls", "length", etc.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
+    /// Exact stop sequence that halted generation, if stopped by a `stop` string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
     /// Optional error message propagated to streaming clients when backend fails mid-stream
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,

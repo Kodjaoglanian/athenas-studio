@@ -337,8 +337,10 @@ pub fn create_router(
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/systemone", post(systemone))
         .route("/v1/tokenize", post(tokenize))
+        .route("/tokenize", post(tokenize))
         .route("/v1/responses", post(responses))
         .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/mcp", post(mcp_endpoint))
         .route("/v1/mcp", post(mcp_endpoint))
         .route("/v1/queue", get(queue_status))
@@ -820,6 +822,9 @@ struct ChatCompletionRequest {
     max_tokens: Option<u32>,
     max_completion_tokens: Option<u32>,
     stream: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    stream_options: Option<StreamOptions>,
     stop: Option<serde_json::Value>,
     seed: Option<u64>,
     /// Optional session ID for server-side conversation history.
@@ -846,6 +851,13 @@ struct ChatCompletionRequest {
     repeat_penalty: Option<f32>,
     presence_penalty: Option<f32>,
     frequency_penalty: Option<f32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StreamOptions {
+    #[serde(default)]
+    #[allow(dead_code)]
+    include_usage: bool,
 }
 
 fn default_true() -> bool {
@@ -1306,16 +1318,20 @@ async fn chat_completions(
                         .finish_reason
                         .clone()
                         .unwrap_or_else(|| "stop".to_string());
+                    let mut choice = serde_json::json!({
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": finish_reason,
+                    });
+                    if let Some(ref sr) = chunk.stop_reason {
+                        choice["stop_reason"] = serde_json::Value::String(sr.clone());
+                    }
                     let mut json = serde_json::json!({
                         "id": stream_id,
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": model_name,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {},
-                            "finish_reason": finish_reason,
-                        }],
+                        "choices": [choice],
                     });
                     if let Some(stats) = &chunk.stats {
                         json["usage"] = serde_json::json!({
@@ -1441,16 +1457,21 @@ async fn chat_completions(
                     }
                 });
 
+                let mut choice = serde_json::json!({
+                    "index": 0,
+                    "message": message_json,
+                    "finish_reason": finish_reason,
+                });
+                if let Some(ref sr) = resp.stop_reason {
+                    choice["stop_reason"] = serde_json::Value::String(sr.clone());
+                }
+
                 let json = serde_json::json!({
                     "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                     "object": "chat.completion",
                     "created": chrono::Utc::now().timestamp(),
                     "model": public_model,
-                    "choices": [{
-                        "index": 0,
-                        "message": message_json,
-                        "finish_reason": finish_reason,
-                    }],
+                    "choices": [choice],
                     "usage": {
                         "prompt_tokens": resp.stats.tokens_prompt,
                         "completion_tokens": resp.stats.tokens_generated,
@@ -1570,6 +1591,12 @@ async fn chat_completions(
                                     "role": "assistant",
                                     "content": resp.message.content.as_text(),
                                 });
+                                if let Some(ref reasoning) = resp.reasoning_content {
+                                    if !reasoning.is_empty() {
+                                        message_json["reasoning_content"] =
+                                            serde_json::Value::String(reasoning.clone());
+                                    }
+                                }
                                 if let Some(ref tool_calls) = resp.tool_calls {
                                     message_json["tool_calls"] = serde_json::to_value(tool_calls)
                                         .unwrap_or(serde_json::Value::Null);
@@ -1581,17 +1608,26 @@ async fn chat_completions(
                                         "stop".to_string()
                                     }
                                 });
+                                let fallback_public_model = public_model_name(
+                                    "",
+                                    next_model,
+                                    Some(resp.model.clone()),
+                                );
+                                let mut choice = serde_json::json!({
+                                    "index": 0,
+                                    "message": message_json,
+                                    "finish_reason": finish_reason,
+                                });
+                                if let Some(ref sr) = resp.stop_reason {
+                                    choice["stop_reason"] = serde_json::Value::String(sr.clone());
+                                }
 
                                 let json = serde_json::json!({
                                     "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
                                     "object": "chat.completion",
                                     "created": chrono::Utc::now().timestamp(),
-                                    "model": resp.model,
-                                    "choices": [{
-                                        "index": 0,
-                                        "message": message_json,
-                                        "finish_reason": finish_reason,
-                                    }],
+                                    "model": fallback_public_model,
+                                    "choices": [choice],
                                     "usage": {
                                         "prompt_tokens": resp.stats.tokens_prompt,
                                         "completion_tokens": resp.stats.tokens_generated,
@@ -1631,8 +1667,12 @@ struct CompletionRequestBody {
     prompt: String,
     temperature: Option<f32>,
     top_p: Option<f32>,
+    top_k: Option<u32>,
     max_tokens: Option<u32>,
     stream: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    stream_options: Option<StreamOptions>,
     stop: Option<serde_json::Value>,
     seed: Option<u64>,
     /// GBNF grammar string for grammar-constrained generation
@@ -1703,6 +1743,7 @@ async fn completions(
         prompt: req.prompt,
         temperature: req.temperature,
         top_p: req.top_p,
+        top_k: req.top_k,
         max_tokens: req.max_tokens,
         stream: req.stream.unwrap_or(false),
         stop,
@@ -1810,17 +1851,32 @@ async fn completions(
                             }
                         }
                     }
-                    let json = serde_json::json!({
+                    let finish_reason = chunk
+                        .finish_reason
+                        .clone()
+                        .unwrap_or_else(|| "stop".to_string());
+                    let mut choice = serde_json::json!({
+                        "index": 0,
+                        "text": "",
+                        "finish_reason": finish_reason,
+                    });
+                    if let Some(ref sr) = chunk.stop_reason {
+                        choice["stop_reason"] = serde_json::Value::String(sr.clone());
+                    }
+                    let mut json = serde_json::json!({
                         "id": stream_id,
                         "object": "text_completion",
                         "created": created,
                         "model": model_name,
-                        "choices": [{
-                            "index": 0,
-                            "text": "",
-                            "finish_reason": "stop",
-                        }],
+                        "choices": [choice],
                     });
+                    if let Some(stats) = &chunk.stats {
+                        json["usage"] = serde_json::json!({
+                            "prompt_tokens": stats.tokens_prompt,
+                            "completion_tokens": stats.tokens_generated,
+                            "total_tokens": stats.tokens_prompt + stats.tokens_generated,
+                        });
+                    }
                     yield Ok::<Event, std::convert::Infallible>(
                         Event::default().data(json.to_string())
                     );
@@ -1870,16 +1926,20 @@ async fn completions(
                     }
                 }
 
+                let mut choice = serde_json::json!({
+                    "index": 0,
+                    "text": resp.text,
+                    "finish_reason": "stop",
+                });
+                if let Some(ref sr) = resp.stop_reason {
+                    choice["stop_reason"] = serde_json::Value::String(sr.clone());
+                }
                 let json = serde_json::json!({
                     "id": format!("cmpl-{}", uuid::Uuid::new_v4()),
                     "object": "text_completion",
                     "created": chrono::Utc::now().timestamp(),
                     "model": public_model,
-                    "choices": [{
-                        "index": 0,
-                        "text": resp.text,
-                        "finish_reason": "stop",
-                    }],
+                    "choices": [choice],
                     "usage": {
                         "prompt_tokens": resp.stats.tokens_prompt,
                         "completion_tokens": resp.stats.tokens_generated,
@@ -3064,8 +3124,12 @@ fn default_encoding_format_api() -> Option<String> {
 
 #[derive(Debug, Deserialize)]
 struct TokenizeApiRequest {
-    /// Text to tokenize
+    /// Text to tokenize (accepts both `text` and llama.cpp-compatible `content`)
+    #[serde(alias = "content")]
     text: String,
+    /// Optional model ID (uses default loaded model if omitted)
+    #[serde(default)]
+    model: Option<String>,
     /// If true, treat `text` as comma-separated token IDs to detokenize
     #[serde(default)]
     detokenize: bool,
@@ -3077,7 +3141,8 @@ async fn tokenize(
     headers: HeaderMap,
     Json(req): Json<TokenizeApiRequest>,
 ) -> Response {
-    let effective_model_for_auth = resolve_effective_model_for_auth(&state, None).await;
+    let effective_model_for_auth =
+        resolve_effective_model_for_auth(&state, req.model.as_deref()).await;
     // Auth check (same as embeddings)
     let auth_key_id: Option<String> =
         match check_auth_full(&headers, &state, effective_model_for_auth.as_deref()).await {
@@ -3116,7 +3181,10 @@ async fn tokenize(
     // Resolve backend
     let backend = {
         let mgr = state.model_manager.lock().await;
-        mgr.get(None)
+        req.model
+            .as_deref()
+            .and_then(|m| mgr.get(Some(m)))
+            .or_else(|| mgr.get(None))
     };
 
     let Some(backend) = backend else {
@@ -3748,6 +3816,7 @@ async fn anthropic_messages(
                         );
                     }
 
+                    let input_tokens = chunk.stats.as_ref().map(|s| s.tokens_prompt).unwrap_or(0);
                     let output_tokens = chunk.stats.as_ref().map(|s| s.tokens_generated).unwrap_or(0);
                     if let Some(stats) = &chunk.stats {
                         metrics.record_tokens(&model_name, stats.tokens_prompt, stats.tokens_generated);
@@ -3768,14 +3837,16 @@ async fn anthropic_messages(
                     let stop_reason = crate::anthropic::map_stop_reason(
                         chunk.finish_reason.as_deref(),
                         saw_tool_calls,
+                        chunk.stop_reason.is_some(),
                     );
                     let delta = serde_json::json!({
                         "type": "message_delta",
                         "delta": {
                             "stop_reason": stop_reason,
-                            "stop_sequence": null,
+                            "stop_sequence": chunk.stop_reason,
                         },
                         "usage": {
+                            "input_tokens": input_tokens,
                             "output_tokens": output_tokens,
                         }
                     });
@@ -4034,6 +4105,80 @@ async fn mcp_endpoint(
     match crate::mcp::handle_mcp_request(req, &ctx).await {
         Some(resp) => Json(resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+#[tracing::instrument(skip_all, fields(endpoint = "/v1/messages/count_tokens"))]
+async fn anthropic_count_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::anthropic::AnthropicMessagesRequest>,
+) -> Response {
+    let effective_model_for_auth =
+        resolve_effective_model_for_auth(&state, Some(req.model.as_str())).await;
+    match check_auth_full(&headers, &state, effective_model_for_auth.as_deref()).await {
+        AuthResult::NoAuthRequired | AuthResult::Allowed { .. } => {}
+        AuthResult::Unauthorized => {
+            return crate::anthropic::anthropic_error(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "Invalid or missing API key",
+            );
+        }
+        AuthResult::RateLimited | AuthResult::QuotaExceeded => {
+            return crate::anthropic::anthropic_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "Rate limit or quota exceeded",
+            );
+        }
+        AuthResult::Forbidden => {
+            return crate::anthropic::anthropic_error(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "Model not allowed for this API key",
+            );
+        }
+    }
+
+    let backend = {
+        let mgr = state.model_manager.lock().await;
+        mgr.get(Some(req.model.as_str())).or_else(|| mgr.get(None))
+    };
+
+    let Some(backend) = backend else {
+        return crate::anthropic::anthropic_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            "No model loaded",
+        );
+    };
+
+    let chat_req = crate::anthropic::anthropic_to_chat_request(&req);
+    let mut text = String::new();
+    for msg in &chat_req.messages {
+        text.push_str(&msg.role.to_string());
+        text.push_str(": ");
+        text.push_str(&msg.content.as_text());
+        text.push('\n');
+    }
+    if let Some(ref tools) = chat_req.tools {
+        text.push_str(&tools.to_string());
+    }
+
+    match backend
+        .tokenize(TokenizeRequest {
+            text,
+            detokenize: false,
+        })
+        .await
+    {
+        Ok(resp) => Json(serde_json::json!({ "input_tokens": resp.count })).into_response(),
+        Err(e) => crate::anthropic::anthropic_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "api_error",
+            &e.to_string(),
+        ),
     }
 }
 

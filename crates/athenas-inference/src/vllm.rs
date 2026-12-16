@@ -260,6 +260,14 @@ impl Backend for VllmBackend {
             "stream": false,
         });
 
+        if let Some(top_k) = request.top_k {
+            body["top_k"] = serde_json::json!(top_k);
+        }
+        if let Some(ref stop) = request.stop {
+            if !stop.is_empty() {
+                body["stop"] = serde_json::json!(stop);
+            }
+        }
         if let Some(ref rf) = request.response_format {
             body["response_format"] = rf.clone();
         }
@@ -312,6 +320,17 @@ impl Backend for VllmBackend {
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
 
+        let finish_reason = result
+            .pointer("/choices/0/finish_reason")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && *s != "null")
+            .map(String::from);
+        let stop_reason = result
+            .pointer("/choices/0/stop_reason")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && *s != "null")
+            .map(String::from);
+
         Ok(ChatResponse {
             model: self.model_name.clone(),
             message: ChatMessage::assistant(content),
@@ -323,7 +342,8 @@ impl Backend for VllmBackend {
             },
             reasoning_content,
             tool_calls: None,
-            finish_reason: None,
+            finish_reason,
+            stop_reason,
         })
     }
 
@@ -359,6 +379,14 @@ impl Backend for VllmBackend {
             "stream_options": {"include_usage": true},
         });
 
+        if let Some(top_k) = request.top_k {
+            body["top_k"] = serde_json::json!(top_k);
+        }
+        if let Some(ref stop) = request.stop {
+            if !stop.is_empty() {
+                body["stop"] = serde_json::json!(stop);
+            }
+        }
         if let Some(ref rf) = request.response_format {
             body["response_format"] = rf.clone();
         }
@@ -387,6 +415,9 @@ impl Backend for VllmBackend {
         use futures::StreamExt;
         let mut stream = resp.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
+        let mut last_finish_reason: Option<String> = None;
+        let mut last_stop_reason: Option<String> = None;
+        let mut last_stats: Option<InferenceStats> = None;
 
         while let Some(chunk_result) = stream.next().await {
             let chunk =
@@ -408,14 +439,32 @@ impl Backend for VllmBackend {
                             text: String::new(),
                             done: true,
                             is_reasoning: false,
-                            stats: None,
-                            ..Default::default()
+                            stats: last_stats,
+                            tool_calls_delta: None,
+                            finish_reason: last_finish_reason,
+                            stop_reason: last_stop_reason,
+                            error: None,
                         })
                         .await;
                     return Ok(());
                 }
 
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
+                    if let Some(u) = json.get("usage").filter(|u| u.is_object()) {
+                        last_stats = Some(InferenceStats {
+                            tokens_generated: u
+                                .get("completion_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u32,
+                            tokens_prompt: u
+                                .get("prompt_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u32,
+                            time_total_ms: 0,
+                            tokens_per_second: 0.0,
+                        });
+                    }
+
                     let delta = json.pointer("/choices/0/delta");
                     let reasoning = delta
                         .and_then(|d| d.get("reasoning_content"))
@@ -472,39 +521,19 @@ impl Backend for VllmBackend {
                         }
                     }
 
-                    let finish = json
+                    if let Some(reason) = json
                         .pointer("/choices/0/finish_reason")
-                        .and_then(|v| v.as_str());
-                    if let Some(reason) = finish {
-                        if !reason.is_null_value() && reason != "null" {
-                            let usage = json.get("usage");
-                            let stats = usage.map(|u| InferenceStats {
-                                tokens_generated: u
-                                    .get("completion_tokens")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0)
-                                    as u32,
-                                tokens_prompt: u
-                                    .get("prompt_tokens")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0)
-                                    as u32,
-                                time_total_ms: 0,
-                                tokens_per_second: 0.0,
-                            });
-                            let _ = tx
-                                .send(StreamChunk {
-                                    text: String::new(),
-                                    done: true,
-                                    is_reasoning: false,
-                                    stats,
-                                    tool_calls_delta: None,
-                                    finish_reason: Some(reason.to_string()),
-                                    error: None,
-                                })
-                                .await;
-                            return Ok(());
-                        }
+                        .and_then(|v| v.as_str())
+                        .filter(|r| !r.is_null_value() && *r != "null")
+                    {
+                        last_finish_reason = Some(reason.to_string());
+                    }
+                    if let Some(sr) = json
+                        .pointer("/choices/0/stop_reason")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty() && *s != "null")
+                    {
+                        last_stop_reason = Some(sr.to_string());
                     }
                 }
             }
@@ -515,8 +544,11 @@ impl Backend for VllmBackend {
                 text: String::new(),
                 done: true,
                 is_reasoning: false,
-                stats: None,
-                ..Default::default()
+                stats: last_stats,
+                tool_calls_delta: None,
+                finish_reason: last_finish_reason,
+                stop_reason: last_stop_reason,
+                error: None,
             })
             .await;
         Ok(())
@@ -536,6 +568,14 @@ impl Backend for VllmBackend {
             "stream": false,
         });
 
+        if let Some(top_k) = request.top_k {
+            body["top_k"] = serde_json::json!(top_k);
+        }
+        if let Some(ref stop) = request.stop {
+            if !stop.is_empty() {
+                body["stop"] = serde_json::json!(stop);
+            }
+        }
         if let Some(ref grammar) = request.grammar {
             body["guided_grammar"] = serde_json::Value::String(grammar.clone());
         }
@@ -582,6 +622,12 @@ impl Backend for VllmBackend {
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
 
+        let stop_reason = result
+            .pointer("/choices/0/stop_reason")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && *s != "null")
+            .map(String::from);
+
         Ok(CompletionResponse {
             model: self.model_name.clone(),
             text,
@@ -591,6 +637,7 @@ impl Backend for VllmBackend {
                 time_total_ms: 0,
                 tokens_per_second: 0.0,
             },
+            stop_reason,
         })
     }
 
