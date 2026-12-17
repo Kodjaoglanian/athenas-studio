@@ -2525,7 +2525,7 @@ mod tests {
 
         let mut state = test_state();
         state.models = vec![test_model(1024)];
-        state.selected_model_index = 0;
+        state.model_selected = 0;
         state.context_size = 262144;
         state.parallel_slots = 1;
 
