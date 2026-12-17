@@ -259,6 +259,7 @@ pub fn render_help_modal(f: &mut Frame, active_tab: usize) {
             vec![
                 ("↑/↓ or j/k", "Select model"),
                 ("Enter", "Load selected model into Chat"),
+                ("c / e", "Configure model profile (context, slots, GPU, etc.)"),
                 ("/", "Filter models live"),
                 ("u", "Unload active model (local or server)"),
                 ("d / Del", "Delete model (with confirmation)"),
@@ -2206,6 +2207,8 @@ fn render_server_telemetry_banner(f: &mut Frame, area: Rect, state: &ServerPanel
     actions.extend(theme::keycap("s", start_label));
     actions.extend(theme::keycap("l", "Load Model"));
     actions.extend(theme::keycap("u", "Unload"));
+    actions.extend(theme::keycap("m", "Switch Model"));
+    actions.extend(theme::keycap("R", "Reset Profile"));
     actions.extend(theme::keycap("k", "API Keys"));
     actions.extend(theme::keycap("[/]", "Sub-tab"));
     f.render_widget(Paragraph::new(Line::from(actions)), rows[3]);
@@ -2308,7 +2311,20 @@ fn render_load_estimate_line(state: &ServerPanelState) -> Line<'static> {
 }
 
 fn render_config_fields(f: &mut Frame, area: Rect, state: &ServerPanelState) {
-    let title = format!(" {} Configuration ", state.active_subtab.label());
+    let title = match state.active_subtab {
+        ServerSubTab::Inference | ServerSubTab::Advanced => {
+            if let Some(model_name) = state.selected_model_display_name() {
+                format!(
+                    " {} Configuration — Profile: {} ",
+                    state.active_subtab.label(),
+                    model_name
+                )
+            } else {
+                format!(" {} Configuration ", state.active_subtab.label())
+            }
+        }
+        _ => format!(" {} Configuration ", state.active_subtab.label()),
+    };
     let block = theme::rounded_block(title, !state.editing);
 
     let visible_indices = state.visible_field_indices();

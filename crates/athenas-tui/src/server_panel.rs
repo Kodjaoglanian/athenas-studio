@@ -797,6 +797,7 @@ impl ServerPanelState {
         } else if self.model_selected >= self.models.len() {
             self.model_selected = self.models.len() - 1;
         }
+        self.load_profile_for_selected_model(config);
     }
 
     /// Set an informational status message (cyan/green in the status bar).
@@ -818,7 +819,18 @@ impl ServerPanelState {
     }
 
     pub fn set_models(&mut self, models: Vec<RegistryModelInfo>) {
+        let prev_path = self.selected_model_path();
         self.models = models;
+        if let Some(ref prev) = prev_path {
+            if let Some(idx) = self
+                .models
+                .iter()
+                .position(|m| m.file_path.to_string_lossy() == *prev)
+            {
+                self.model_selected = idx;
+                return;
+            }
+        }
         if self.models.is_empty() {
             self.model_selected = 0;
         } else if self.model_selected >= self.models.len() {
@@ -889,6 +901,7 @@ impl ServerPanelState {
         self.otel_environment = config.server.otel.environment.clone().unwrap_or_default();
         self.ip_allowlist = config.server.ip_allowlist.join(", ");
         self.ip_denylist = config.server.ip_denylist.join(", ");
+        self.load_profile_for_selected_model(config);
     }
 
     pub fn visible_field_indices(&self) -> Vec<usize> {
@@ -1814,6 +1827,36 @@ impl ServerPanelState {
         Some(athenas_core::ModelProfileStore::profile_key(&path))
     }
 
+    /// Delete the selected model's saved profile and reload global defaults into the panel.
+    pub fn reset_selected_model_profile(&mut self, config: &AppConfig) -> Option<String> {
+        let path = self.selected_model_path()?;
+        let key = athenas_core::ModelProfileStore::profile_key(&path);
+        let _ = athenas_core::ModelProfileStore::default_store().delete(&path);
+        self.load_profile_for_selected_model(config);
+        Some(key)
+    }
+
+    /// Select a model by its filesystem path and load its saved per-model profile.
+    pub fn select_model_by_path(&mut self, path: &str, config: &AppConfig) -> bool {
+        if let Some(idx) = self
+            .models
+            .iter()
+            .position(|m| m.file_path.to_string_lossy() == path)
+        {
+            self.model_selected = idx;
+            self.load_profile_for_selected_model(config);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Human-readable name (profile key) of the currently selected model.
+    pub fn selected_model_display_name(&self) -> Option<String> {
+        self.selected_model_path()
+            .map(|p| athenas_core::ModelProfileStore::profile_key(&p))
+    }
+
     /// Cycle `draft_model` through `(none)` (off), `auto` (sibling dspark/dflash),
     /// and all local `.gguf` draft candidates (dedicated `dspark`/`dflash` files
     /// first). Returns a concise display name for the status bar.
@@ -2538,5 +2581,27 @@ mod tests {
         let prof = state.build_selected_model_profile();
         assert_eq!(prof.context_size, Some(262144));
         assert_eq!(prof.parallel_slots, Some(1));
+    }
+
+    #[test]
+    fn select_model_by_path_and_set_models_preserve_selection() {
+        let cfg = AppConfig::default();
+        let mut m1 = test_model(1024);
+        m1.name = "gemma.gguf".to_string();
+        m1.file_path = std::path::PathBuf::from("/models/gemma.gguf");
+        let mut m2 = test_model(512);
+        m2.name = "d1-2b.gguf".to_string();
+        m2.file_path = std::path::PathBuf::from("/models/d1-2b.gguf");
+
+        let mut state = test_state();
+        state.set_models(vec![m1.clone(), m2.clone()]);
+        assert!(state.select_model_by_path("/models/d1-2b.gguf", &cfg));
+        assert_eq!(state.model_selected, 1);
+        assert_eq!(state.selected_model_display_name().as_deref(), Some("d1-2b"));
+
+        // Reordered refresh keeps d1-2b selected by path
+        state.set_models(vec![m2, m1]);
+        assert_eq!(state.model_selected, 0);
+        assert_eq!(state.selected_model_display_name().as_deref(), Some("d1-2b"));
     }
 }

@@ -641,6 +641,10 @@ impl TuiApp {
         if let Ok(models) = task.await {
             self.model_list_state.set_models(models.clone());
             self.server_panel_state.set_models(models);
+            if !self.server_panel_state.editing {
+                self.server_panel_state
+                    .load_profile_for_selected_model(&self.config);
+            }
         }
     }
 
@@ -1283,6 +1287,24 @@ impl TuiApp {
                     self.log(&format!("Loading model from {}", path));
                     self.load_model(&path).await;
                     self.mode = AppMode::Chat;
+                }
+            }
+            KeyCode::Char('c') | KeyCode::Char('e') => {
+                if let Some(model) = self.model_list_state.selected().cloned() {
+                    let path = model.file_path.to_string_lossy().to_string();
+                    let models_clone = self.model_list_state.models.clone();
+                    self.server_panel_state.set_models(models_clone);
+                    self.server_panel_state
+                        .select_model_by_path(&path, &self.config);
+                    self.server_panel_state
+                        .set_subtab(crate::server_panel::ServerSubTab::Inference);
+                    self.server_panel_state.set_status(format!(
+                        "Editing profile: {} (ctx={}, slots={}) — changes save per model",
+                        athenas_core::ModelProfileStore::profile_key(&path),
+                        self.server_panel_state.context_size,
+                        self.server_panel_state.parallel_slots
+                    ));
+                    self.mode = AppMode::Server;
                 }
             }
             KeyCode::Delete | KeyCode::Char('d') => {
@@ -2626,6 +2648,38 @@ impl TuiApp {
                             .set_error("Server not running — start it to manage keys".to_string());
                     } else {
                         self.refresh_api_keys().await;
+                    }
+                }
+                KeyCode::Char('m') | KeyCode::Char('M') => {
+                    if !self.server_panel_state.models.is_empty() {
+                        if key.code == KeyCode::Char('m') {
+                            self.server_panel_state.select_model_next();
+                        } else {
+                            self.server_panel_state.select_model_prev();
+                        }
+                        self.server_panel_state
+                            .load_profile_for_selected_model(&self.config);
+                        if let Some(name) = self.server_panel_state.selected_model_display_name() {
+                            self.server_panel_state.set_status(format!(
+                                "Profile: {} (ctx={}, slots={})",
+                                name,
+                                self.server_panel_state.context_size,
+                                self.server_panel_state.parallel_slots
+                            ));
+                        }
+                    }
+                }
+                KeyCode::Char('R') => {
+                    if let Some(name) = self
+                        .server_panel_state
+                        .reset_selected_model_profile(&self.config)
+                    {
+                        self.server_panel_state.set_status(format!(
+                            "Reset profile '{}' to global defaults (ctx={}, slots={})",
+                            name,
+                            self.server_panel_state.context_size,
+                            self.server_panel_state.parallel_slots
+                        ));
                     }
                 }
                 KeyCode::Down => {
