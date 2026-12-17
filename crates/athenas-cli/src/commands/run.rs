@@ -18,10 +18,11 @@ pub async fn run(
 
     let mut backend = BackendFactory::create_for_model(backend_type, &hardware, &model_path)?;
 
-    let effective_gpu_layers = gpu_layers.unwrap_or(config.inference.default_gpu_layers);
     let profile = athenas_core::ModelProfileStore::default_store().load(&model_path);
     let mut load_config = ModelLoadConfig::from_profile(model_path, &config, &profile);
-    load_config.gpu_layers = effective_gpu_layers;
+    if let Some(gl) = gpu_layers {
+        load_config.gpu_layers = gl;
+    }
     load_config.parallel_slots = 1;
 
     backend.load_model(load_config).await?;

@@ -2072,28 +2072,9 @@ impl ServerPanelState {
         config.server.enable_compression = self.compression_enabled;
         config.server.queue_visibility = self.queue_visibility;
         config.inference.default_backend = self.backend;
-        config.inference.default_gpu_layers = self.gpu_layers;
         config.inference.gpu_runtime = self.gpu_runtime;
         config.inference.gpu_device = self.gpu_device;
-        config.inference.default_context_size = self.context_size;
-        config.inference.default_batch_size = self.batch_size;
-        config.inference.default_ubatch_size = self.ubatch_size;
         config.inference.default_threads = self.threads;
-        config.inference.flash_attention = self.flash_attention;
-        config.inference.kv_cache_type = self.kv_cache_type;
-        config.inference.default_max_tokens = self.max_tokens;
-        config.inference.default_temperature = self.temperature;
-        config.inference.default_top_p = self.top_p;
-        config.inference.default_min_p = self.min_p;
-        config.inference.default_repeat_penalty = self.repeat_penalty;
-        // Keep reasoning_enabled / reasoning_budget scoped to the selected
-        // model's profile when a model is selected, so toggling thinking on
-        // one model in a multi-model setup does not overwrite the global
-        // default for other loaded models.
-        if self.selected_model_path().is_none() {
-            config.inference.reasoning_enabled = self.reasoning_enabled;
-            config.inference.reasoning_budget = self.reasoning_budget;
-        }
         config.inference.ram_reserve_mb = self.ram_reserve_mb;
         config.inference.cpu_reserve_cores = self.cpu_reserve_cores;
         config.inference.auto_resource_limits = self.auto_resource_limits;
@@ -2106,22 +2087,41 @@ impl ServerPanelState {
                 .filter(|s| !s.is_empty())
                 .collect()
         };
-        config.inference.parallel_slots = self.parallel_slots;
-        config.inference.draft_model = if self.draft_model.is_empty() {
-            None
-        } else {
-            Some(self.draft_model.clone())
-        };
-        config.inference.draft_max_tokens = self.draft_max_tokens;
         config.inference.draft_min_ctx = self.draft_min_ctx;
-        config.inference.spec_mode = self.spec_mode;
-        config.inference.prompt_cache_enabled = self.prompt_cache_enabled;
-        config.inference.load_mode = self.load_mode;
-        config.inference.lazy_mode = self.lazy_mode;
-        config.inference.moe_offload = self.moe_offload;
-        config.inference.moe_cpu_layers = self.moe_cpu_layers;
-        config.inference.moe_cache_mib = self.moe_cache_mib;
-        config.inference.moe_cache_cpu_share = self.moe_cache_cpu_share;
+        // Keep per-model profile fields scoped to the selected model's profile
+        // (~/.athenas/profiles/<model>.toml) when a model is selected, so editing
+        // one model's context_size, parallel_slots, reasoning, etc. in a multi-model
+        // setup never overwrites the global defaults in config.toml for other models.
+        if self.selected_model_path().is_none() {
+            config.inference.default_gpu_layers = self.gpu_layers;
+            config.inference.default_context_size = self.context_size;
+            config.inference.default_batch_size = self.batch_size;
+            config.inference.default_ubatch_size = self.ubatch_size;
+            config.inference.flash_attention = self.flash_attention;
+            config.inference.kv_cache_type = self.kv_cache_type;
+            config.inference.default_max_tokens = self.max_tokens;
+            config.inference.default_temperature = self.temperature;
+            config.inference.default_top_p = self.top_p;
+            config.inference.default_min_p = self.min_p;
+            config.inference.default_repeat_penalty = self.repeat_penalty;
+            config.inference.reasoning_enabled = self.reasoning_enabled;
+            config.inference.reasoning_budget = self.reasoning_budget;
+            config.inference.parallel_slots = self.parallel_slots;
+            config.inference.draft_model = if self.draft_model.is_empty() {
+                None
+            } else {
+                Some(self.draft_model.clone())
+            };
+            config.inference.draft_max_tokens = self.draft_max_tokens;
+            config.inference.spec_mode = self.spec_mode;
+            config.inference.prompt_cache_enabled = self.prompt_cache_enabled;
+            config.inference.load_mode = self.load_mode;
+            config.inference.lazy_mode = self.lazy_mode;
+            config.inference.moe_offload = self.moe_offload;
+            config.inference.moe_cpu_layers = self.moe_cpu_layers;
+            config.inference.moe_cache_mib = self.moe_cache_mib;
+            config.inference.moe_cache_cpu_share = self.moe_cache_cpu_share;
+        }
         config.server.vector_store.enabled = self.vs_enabled;
         config.server.vector_store.max_documents = self.vs_max_documents;
         config.server.vector_store.default_top_k = self.vs_top_k;
@@ -2515,5 +2515,28 @@ mod tests {
         state.edit_buffer = "AUTO".to_string();
         assert!(state.save_edit().is_ok());
         assert_eq!(state.draft_model, "auto");
+    }
+
+    #[test]
+    fn build_app_config_preserves_global_defaults_when_model_selected() {
+        let mut base = AppConfig::default();
+        base.inference.default_context_size = 128000;
+        base.inference.parallel_slots = 2;
+
+        let mut state = test_state();
+        state.models = vec![test_model(1024)];
+        state.selected_model_index = 0;
+        state.context_size = 262144;
+        state.parallel_slots = 1;
+
+        let cfg = state.build_app_config(&base);
+        // Editing a selected model must NOT overwrite global config.toml defaults
+        assert_eq!(cfg.inference.default_context_size, 128000);
+        assert_eq!(cfg.inference.parallel_slots, 2);
+
+        // And the per-model profile captures the model-specific overrides
+        let prof = state.build_selected_model_profile();
+        assert_eq!(prof.context_size, Some(262144));
+        assert_eq!(prof.parallel_slots, Some(1));
     }
 }

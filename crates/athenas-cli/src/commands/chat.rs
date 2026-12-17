@@ -22,17 +22,14 @@ pub async fn run(
     let mut backend = BackendFactory::create_for_model(backend, &hardware, &model_path)?;
 
     println!("Loading model: {}", model_path);
-    // 0 = use config default (allows CLI to omit --context-size and still respect config.toml)
-    let effective_context_size = if context_size == 0 {
-        config.inference.default_context_size
-    } else {
-        context_size
-    };
-    let effective_gpu_layers = gpu_layers.unwrap_or(config.inference.default_gpu_layers);
     let profile = athenas_core::ModelProfileStore::default_store().load(&model_path);
     let mut load_config = ModelLoadConfig::from_profile(model_path.clone(), &config, &profile);
-    load_config.gpu_layers = effective_gpu_layers;
-    load_config.context_size = effective_context_size;
+    if let Some(gl) = gpu_layers {
+        load_config.gpu_layers = gl;
+    }
+    if context_size > 0 {
+        load_config.context_size = context_size;
+    }
     load_config.parallel_slots = 1;
 
     backend.load_model(load_config).await?;

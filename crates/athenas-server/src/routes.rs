@@ -2408,11 +2408,63 @@ async fn load_model_endpoint(
 
     let inference = inference_config_for_load(&state.inference_defaults).await;
 
-    let context_size = req.context_size.unwrap_or(inference.default_context_size);
-    let mut batch_size = req.batch_size.unwrap_or(inference.default_batch_size);
-    if inference.auto_resource_limits && batch_size > context_size {
-        batch_size = context_size;
+    let (mut app_config, saved_profile) = {
+        let model_path_clone = req.model_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let cfg = athenas_core::AppConfig::load().unwrap_or_default();
+            let prof = athenas_core::ModelProfileStore::default_store().load(&model_path_clone);
+            (cfg, prof)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                athenas_core::AppConfig::default(),
+                athenas_core::ModelProfile::default(),
+            )
+        })
+    };
+    app_config.inference = inference.clone();
+
+    let mut load_config =
+        ModelLoadConfig::from_profile(req.model_path.clone(), &app_config, &saved_profile);
+    // Apply explicit per-request overrides from POST /v1/models/load ONLY when provided,
+    // so saved per-model profile settings (context_size, parallel_slots, batch_size,
+    // gpu_layers, etc.) are never clobbered by global defaults.
+    if let Some(gl) = req.gpu_layers {
+        load_config.gpu_layers = gl;
     }
+    if let Some(ctx) = req.context_size {
+        load_config.context_size = ctx;
+    }
+    if let Some(bs) = req.batch_size {
+        load_config.batch_size = bs;
+    }
+    if inference.auto_resource_limits && load_config.batch_size > load_config.context_size {
+        load_config.batch_size = load_config.context_size;
+    }
+    load_config.ubatch_size = load_config.ubatch_size.min(load_config.batch_size).max(1);
+    if let Some(t) = req.threads {
+        load_config.threads = t;
+    }
+    if let Some(fa) = req.flash_attention {
+        load_config.flash_attention = fa;
+    }
+    if let Some(re) = req.reasoning_enabled {
+        load_config.reasoning_enabled = re;
+    }
+    if let Some(rb) = req.reasoning_budget {
+        load_config.reasoning_budget = rb;
+    }
+    if req.mmproj_path.is_some() {
+        load_config.mmproj_path = req.mmproj_path;
+    }
+    if !req.lora_paths.is_empty() {
+        load_config.lora_paths = req.lora_paths.clone();
+    }
+    if let Some(ps) = req.parallel_slots {
+        load_config.parallel_slots = ps;
+    }
+    load_config.auto_install_deps = state.auto_install_deps;
 
     let backend_type = match req.backend.as_deref() {
         Some("llama.cpp") | Some("llamacpp") | Some("llama") => athenas_core::BackendType::LlamaCpp,
@@ -2464,13 +2516,13 @@ async fn load_model_endpoint(
         .unwrap_or((0, false));
 
         if size_mb > 0 {
-            let ctx = context_size;
+            let ctx = load_config.context_size;
             // ONNX ignores gpu_layers without a GPU execution provider —
             // count it fully against RAM.
             let gpu_layers = if is_onnx && !athenas_inference::GPU_OFFLOAD_CAPABLE {
                 0
             } else {
-                req.gpu_layers.unwrap_or(inference.default_gpu_layers)
+                load_config.gpu_layers
             };
             let est = athenas_core::estimate_model_memory(size_mb, ctx, gpu_layers, &hardware);
             if let Some((resource, needed, avail)) = est.shortfall(&hardware) {
@@ -2503,54 +2555,6 @@ async fn load_model_endpoint(
                     .into_response();
             }
         };
-
-    let (app_config, saved_profile) = {
-        let model_path_clone = req.model_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let cfg = athenas_core::AppConfig::load().unwrap_or_default();
-            let prof = athenas_core::ModelProfileStore::default_store().load(&model_path_clone);
-            (cfg, prof)
-        })
-        .await
-        .unwrap_or_else(|_| {
-            (
-                athenas_core::AppConfig::default(),
-                athenas_core::ModelProfile::default(),
-            )
-        })
-    };
-
-    let mut load_config =
-        ModelLoadConfig::from_profile(req.model_path.clone(), &app_config, &saved_profile);
-    // Apply any explicit per-request overrides from POST /v1/models/load
-    if let Some(gl) = req.gpu_layers {
-        load_config.gpu_layers = gl;
-    }
-    load_config.context_size = context_size;
-    load_config.batch_size = batch_size;
-    load_config.ubatch_size = load_config.ubatch_size.min(batch_size).max(1);
-    if let Some(t) = req.threads {
-        load_config.threads = t;
-    }
-    if let Some(fa) = req.flash_attention {
-        load_config.flash_attention = fa;
-    }
-    if let Some(re) = req.reasoning_enabled {
-        load_config.reasoning_enabled = re;
-    }
-    if let Some(rb) = req.reasoning_budget {
-        load_config.reasoning_budget = rb;
-    }
-    if req.mmproj_path.is_some() {
-        load_config.mmproj_path = req.mmproj_path;
-    }
-    if !req.lora_paths.is_empty() {
-        load_config.lora_paths = req.lora_paths.clone();
-    }
-    if let Some(ps) = req.parallel_slots {
-        load_config.parallel_slots = ps;
-    }
-    load_config.auto_install_deps = state.auto_install_deps;
 
     let stored_load_config = load_config.clone();
     if let Err(e) = backend.load_model(load_config).await {

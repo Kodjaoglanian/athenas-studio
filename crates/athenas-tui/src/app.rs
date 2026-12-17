@@ -3279,14 +3279,14 @@ impl TuiApp {
             .set_status(format!("Loading additional model: {}...", model_name));
         self.additional_model_name_hint = Some(model_name.clone());
 
-        // If detached server, use HTTP API to load model
+        // If detached server, use HTTP API to load model.
+        // Do NOT send the currently-selected model's context_size/gpu_layers/batch_size
+        // here — let the server resolve the additional model's own saved profile
+        // (~/.athenas/profiles/<model>.toml) with global defaults as fallback.
         if let Some(ref state) = self.server_state {
             let host = self.connect_host();
             let port = state.port;
             let api_key = self.server_panel_state.auth_bearer().map(|s| s.to_string());
-            let gpu_layers = self.server_panel_state.gpu_layers;
-            let context_size = self.server_panel_state.context_size;
-            let batch_size = self.server_panel_state.batch_size;
 
             let task = tokio::spawn(async move {
                 let client = http_client(120)?;
@@ -3294,9 +3294,6 @@ impl TuiApp {
 
                 let body = serde_json::json!({
                     "model_path": model_path,
-                    "gpu_layers": gpu_layers,
-                    "context_size": context_size,
-                    "batch_size": batch_size,
                     "set_default": false,
                 });
 

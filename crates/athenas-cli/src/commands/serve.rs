@@ -46,47 +46,46 @@ pub async fn run(
     let mut backend = BackendFactory::create_for_model(backend_type, &hardware, &model_path)?;
 
     println!("Loading model: {}", model_path);
-    // Fall back to config values when CLI args are at defaults
-    let effective_gpu_runtime = if gpu_runtime == athenas_core::GpuRuntime::Auto {
-        config.inference.gpu_runtime
-    } else {
-        gpu_runtime
-    };
-    let effective_gpu_device = gpu_device.or(config.inference.gpu_device);
+    // Load per-model profile first so saved per-model settings (context_size,
+    // parallel_slots, gpu_layers, batch_size, etc.) take precedence over global
+    // config.toml defaults, while explicit CLI flags still override the profile.
+    let profile = athenas_core::ModelProfileStore::default_store().load(&model_path);
+    let mut load_config = ModelLoadConfig::from_profile(model_path.clone(), &config, &profile);
 
-    // Apply auto resource limits if enabled
-    let mut effective_threads = threads.unwrap_or(config.inference.default_threads);
-    let mut effective_batch_size = batch_size.unwrap_or(config.inference.default_batch_size);
-    // 0 = use config default (allows CLI to omit --context-size and still respect config.toml)
-    let mut effective_context_size = if context_size == 0 {
-        config.inference.default_context_size
-    } else {
-        context_size
-    };
-
-    // Resolve draft model path (sanitizing stray newlines; relative to models_dir or absolute)
-    let draft_model_path = config
-        .inference
-        .draft_model
-        .as_deref()
-        .and_then(|p| athenas_core::resolve_draft_model_path(p, &config.paths.models_dir));
+    // Apply explicit CLI overrides only when provided
+    if gpu_runtime != athenas_core::GpuRuntime::Auto {
+        load_config.gpu_runtime = gpu_runtime;
+    }
+    if let Some(dev) = gpu_device {
+        load_config.gpu_device = Some(dev);
+    }
+    if let Some(gl) = gpu_layers {
+        load_config.gpu_layers = gl;
+    }
+    if let Some(t) = threads {
+        load_config.threads = t;
+    }
+    if let Some(bs) = batch_size {
+        load_config.batch_size = bs;
+    }
+    if context_size > 0 {
+        load_config.context_size = context_size;
+    }
 
     if config.inference.auto_resource_limits {
         // Cap threads: leave cpu_reserve_cores free for the OS
-        if effective_threads == 0 {
-            // 0 = auto: use all cores minus reserve
-            effective_threads = hardware
+        if load_config.threads == 0 {
+            load_config.threads = hardware
                 .cpus
                 .saturating_sub(config.inference.cpu_reserve_cores)
                 .max(1);
         } else {
-            // User specified a value — cap it at (cpus - reserve)
             let max_threads = hardware
                 .cpus
                 .saturating_sub(config.inference.cpu_reserve_cores)
                 .max(1);
-            if effective_threads > max_threads {
-                effective_threads = max_threads;
+            if load_config.threads > max_threads {
+                load_config.threads = max_threads;
             }
         }
 
@@ -106,35 +105,23 @@ pub async fn run(
             let usable_for_kv = usable / 2;
             let max_ctx_u64 = (usable_for_kv / 64).saturating_mul(1024);
             let max_ctx = max_ctx_u64.min(u32::MAX as u64) as u32;
-            if max_ctx > 0 && effective_context_size > max_ctx {
-                effective_context_size = max_ctx.max(512);
+            if max_ctx > 0 && load_config.context_size > max_ctx {
+                load_config.context_size = max_ctx.max(512);
             }
         }
 
         // Cap batch size — can't exceed context size
-        if effective_batch_size > effective_context_size {
-            effective_batch_size = effective_context_size;
+        if load_config.batch_size > load_config.context_size {
+            load_config.batch_size = load_config.context_size;
         }
 
         println!(
             "Auto resource limits: threads={}, context={}, batch={}",
-            effective_threads, effective_context_size, effective_batch_size
+            load_config.threads, load_config.context_size, load_config.batch_size
         );
     }
 
-    let effective_gpu_layers = gpu_layers.unwrap_or(config.inference.default_gpu_layers);
-    let profile = athenas_core::ModelProfileStore::default_store().load(&model_path);
-    let mut load_config = ModelLoadConfig::from_profile(model_path, &config, &profile);
-    load_config.gpu_layers = effective_gpu_layers;
-    load_config.gpu_runtime = effective_gpu_runtime;
-    load_config.gpu_device = effective_gpu_device;
-    load_config.context_size = effective_context_size;
-    load_config.batch_size = effective_batch_size;
-    load_config.ubatch_size = load_config.ubatch_size.min(effective_batch_size).max(1);
-    load_config.threads = effective_threads;
-    if draft_model_path.is_some() {
-        load_config.draft_model_path = draft_model_path;
-    }
+    load_config.ubatch_size = load_config.ubatch_size.min(load_config.batch_size).max(1);
 
     let initial_load_config = load_config.clone();
     backend.load_model(load_config).await?;
