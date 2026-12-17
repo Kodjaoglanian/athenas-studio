@@ -259,7 +259,10 @@ pub fn render_help_modal(f: &mut Frame, active_tab: usize) {
             vec![
                 ("↑/↓ or j/k", "Select model"),
                 ("Enter", "Load selected model into Chat"),
-                ("c / e", "Configure model profile (context, slots, GPU, etc.)"),
+                (
+                    "c / e",
+                    "Configure model profile (context, slots, GPU, etc.)",
+                ),
                 ("/", "Filter models live"),
                 ("u", "Unload active model (local or server)"),
                 ("d / Del", "Delete model (with confirmation)"),

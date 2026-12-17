@@ -2597,11 +2597,17 @@ mod tests {
         state.set_models(vec![m1.clone(), m2.clone()]);
         assert!(state.select_model_by_path("/models/d1-2b.gguf", &cfg));
         assert_eq!(state.model_selected, 1);
-        assert_eq!(state.selected_model_display_name().as_deref(), Some("d1-2b"));
+        assert_eq!(
+            state.selected_model_display_name().as_deref(),
+            Some("d1-2b")
+        );
 
         // Reordered refresh keeps d1-2b selected by path
         state.set_models(vec![m2, m1]);
         assert_eq!(state.model_selected, 0);
-        assert_eq!(state.selected_model_display_name().as_deref(), Some("d1-2b"));
+        assert_eq!(
+            state.selected_model_display_name().as_deref(),
+            Some("d1-2b")
+        );
     }
 }
